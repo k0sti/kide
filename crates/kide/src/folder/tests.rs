@@ -47,6 +47,30 @@ fn the_lock_is_exclusive_and_reading_needs_none() {
 }
 
 #[test]
+#[cfg(unix)]
+fn dropping_unlocks_while_an_inherited_descriptor_is_open() {
+    let tmp = TempDir::new("folder");
+    Folder::init(tmp.path()).unwrap();
+    let first = Folder::open_unsynced(tmp.path()).unwrap();
+    // dup and fork share the same open file description. Keeping a duplicate
+    // alive reproduces a child between fork and exec without a timing race.
+    let inherited = first.lock.as_ref().unwrap().try_clone().unwrap();
+    assert!(matches!(
+        Folder::open_unsynced(tmp.path()),
+        Err(Error::Unavailable(_))
+    ));
+    drop(first);
+    let reopened = Folder::open_unsynced(tmp.path()).unwrap();
+    drop(inherited);
+    assert!(matches!(
+        Folder::open_unsynced(tmp.path()),
+        Err(Error::Unavailable(_))
+    ));
+    drop(reopened);
+    Folder::open_unsynced(tmp.path()).unwrap();
+}
+
+#[test]
 fn head_is_rewritten_and_the_old_root_retained() {
     let tmp = TempDir::new("folder");
     Folder::init(tmp.path()).unwrap();

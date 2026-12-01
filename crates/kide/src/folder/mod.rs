@@ -58,6 +58,18 @@ pub struct Folder {
     lock: Option<File>,
 }
 
+impl Drop for Folder {
+    fn drop(&mut self) {
+        if let Some(lock) = &self.lock {
+            // A child between fork and exec can still hold this open file
+            // description, so closing our descriptor alone may keep it locked.
+            if let Err(e) = lock.unlock() {
+                crate::log!("unlock {}: {e}", self.state.display());
+            }
+        }
+    }
+}
+
 impl Folder {
     /// Creates `.kide/`: a configuration template, an empty index, `HEAD`
     /// at the root of empty content, no retained roots, and the stores.
