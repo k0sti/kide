@@ -145,10 +145,24 @@ mod tests {
     use std::sync::Mutex;
 
     /// A store that remembers which ids were read.
-    #[derive(Default)]
-    struct Counting(MemStore, Mutex<Vec<Hash>>);
+    struct Counting(
+        std::sync::Arc<dyn ObjectStore>,
+        std::sync::Arc<Mutex<Vec<Hash>>>,
+    );
+
+    impl Default for Counting {
+        fn default() -> Self {
+            Self(std::sync::Arc::new(MemStore::new()), Default::default())
+        }
+    }
 
     impl ObjectStore for Counting {
+        fn read_view(&self) -> Result<std::sync::Arc<dyn ObjectStore>> {
+            Ok(std::sync::Arc::new(Self(
+                self.0.read_view()?,
+                self.1.clone(),
+            )))
+        }
         fn has(&self, id: &Hash) -> Result<bool> {
             self.0.has(id)
         }
@@ -168,6 +182,9 @@ mod tests {
         fn ids(&self) -> Result<Vec<Hash>> {
             self.0.ids()
         }
+        fn clear(&self) -> Result<()> {
+            self.0.clear()
+        }
     }
 
     #[test]
@@ -180,7 +197,7 @@ mod tests {
             store.put_known(id, b)
         })
         .unwrap();
-        let is_node = |id: &Hash| crate::load::node(&store.0, id).is_ok();
+        let is_node = |id: &Hash| crate::load::node(&*store.0, id).is_ok();
         let chunks: Vec<Hash> = written.into_iter().filter(|id| !is_node(id)).collect();
         let record = Record {
             change: Vec::new(),

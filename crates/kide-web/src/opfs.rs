@@ -16,7 +16,7 @@ use kide::error::{Error, Result};
 use kide::hash::{Hash, h};
 use kide::iface::ObjectStore;
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
@@ -274,6 +274,15 @@ fn parse(b: &[u8]) -> Option<(Hash, u32, u64)> {
 }
 
 impl ObjectStore for OpfsStore {
+    fn read_view(&self) -> Result<Arc<dyn ObjectStore>> {
+        let state = self.state();
+        let objects = state
+            .present
+            .keys()
+            .map(|id| Ok((*id, state.get(id)?)))
+            .collect::<Result<_>>()?;
+        Ok(Arc::new(ReadView(objects)))
+    }
     fn has(&self, id: &Hash) -> Result<bool> {
         Ok(self.state().present.contains_key(id))
     }
@@ -314,6 +323,35 @@ impl ObjectStore for OpfsStore {
 
     fn compact(&self) -> Result<()> {
         self.state().compact()
+    }
+}
+
+struct ReadView(HashMap<Hash, Vec<u8>>);
+
+impl ObjectStore for ReadView {
+    fn read_view(&self) -> Result<Arc<dyn ObjectStore>> {
+        Ok(Arc::new(Self(self.0.clone())))
+    }
+    fn has(&self, id: &Hash) -> Result<bool> {
+        Ok(self.0.contains_key(id))
+    }
+    fn get(&self, id: &Hash) -> Result<Vec<u8>> {
+        self.0.get(id).cloned().ok_or(Error::NotFound(*id))
+    }
+    fn ids(&self) -> Result<Vec<Hash>> {
+        Ok(self.0.keys().copied().collect())
+    }
+    fn put(&self, _: &[u8]) -> Result<Hash> {
+        Err(Error::Invalid("the object view is read-only".into()))
+    }
+    fn put_known(&self, _: &Hash, _: &[u8]) -> Result<()> {
+        Err(Error::Invalid("the object view is read-only".into()))
+    }
+    fn remove(&self, _: &Hash) -> Result<()> {
+        Err(Error::Invalid("the object view is read-only".into()))
+    }
+    fn clear(&self) -> Result<()> {
+        Err(Error::Invalid("the object view is read-only".into()))
     }
 }
 

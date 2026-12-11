@@ -85,6 +85,9 @@ fn an_unreachable_device_deletes_nothing() {
 pub struct Damaged(pub Arc<dyn ObjectStore>, pub Hash);
 
 impl ObjectStore for Damaged {
+    fn read_view(&self) -> kide::Result<Arc<dyn ObjectStore>> {
+        Ok(Arc::new(Self(self.0.read_view()?, self.1)))
+    }
     fn has(&self, id: &Hash) -> kide::Result<bool> {
         self.0.has(id)
     }
@@ -106,6 +109,9 @@ impl ObjectStore for Damaged {
     }
     fn ids(&self) -> kide::Result<Vec<Hash>> {
         self.0.ids()
+    }
+    fn clear(&self) -> kide::Result<()> {
+        self.0.clear()
     }
 }
 

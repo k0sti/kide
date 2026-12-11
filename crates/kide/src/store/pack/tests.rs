@@ -55,6 +55,155 @@ fn read_only_conformance() {
 }
 
 #[test]
+fn read_view_pins_compacted_and_cleared_segments_across_reopen() {
+    let tmp = TempDir::new("pack-view");
+    let s = open(tmp.path(), 1024);
+    let objects: Vec<_> = (0..4).map(|i| vec![i; 300]).collect();
+    let ids: Vec<_> = objects.iter().map(|b| s.put(b).unwrap()).collect();
+    let view = s.read_view().unwrap();
+    s.remove(&ids[0]).unwrap();
+    s.remove(&ids[1]).unwrap();
+    s.compact().unwrap();
+    assert!(
+        !tmp.path().join(seg_name(1)).exists(),
+        "actual victim reclaimed"
+    );
+    object_store_read(&*view, &objects);
+    s.clear().unwrap();
+    s.put(b"reused first segment").unwrap();
+    s.sync().unwrap();
+    assert!(
+        tmp.path().join(seg_name(1)).exists(),
+        "segment number reused"
+    );
+    drop(s);
+    let reopened = open(tmp.path(), 1024);
+    object_store_read(&reopened, &[b"reused first segment".to_vec()]);
+    object_store_read(&*view, &objects);
+    let nested = view.read_view().unwrap();
+    drop(view);
+    object_store_read(&*nested, &objects);
+}
+
+#[test]
+fn read_view_measurements() {
+    if !crate::conformance::full_tests() {
+        return;
+    }
+    use std::time::Instant;
+    let tmp = TempDir::new("pack-view-measurements");
+    let s = open(tmp.path(), SEGMENT_MAX);
+    let mut ids = Vec::new();
+    for i in 0..500_000_u64 {
+        ids.push(s.put(&i.to_le_bytes()).unwrap());
+    }
+    s.sync().unwrap();
+    let mut opens = Vec::new();
+    let mut captures = Vec::new();
+    for _ in 0..12 {
+        let start = Instant::now();
+        let reopened = PackStore::open_read_only(tmp.path()).unwrap();
+        opens.push(start.elapsed());
+        assert_eq!(reopened.ids().unwrap().len(), ids.len());
+        let start = Instant::now();
+        let view = s.read_view().unwrap();
+        captures.push(start.elapsed());
+        assert_eq!(view.ids().unwrap().len(), ids.len());
+    }
+    let view = s.read_view().unwrap();
+    let mut reads = Vec::new();
+    for id in ids.iter().step_by(500) {
+        let start = Instant::now();
+        assert_eq!(h(&view.get(id).unwrap()), *id);
+        reads.push(start.elapsed());
+    }
+    opens.sort();
+    captures.sort();
+    reads.sort();
+    eprintln!(
+        "read_view: objects={} index_bytes={} warm_open_p50={:?} p95={:?} capture_p50={:?} p95={:?} retained_get_p50={:?} p95={:?} map_capacity={} entry_bytes={}",
+        ids.len(),
+        fs::metadata(tmp.path().join("index")).unwrap().len(),
+        opens[6],
+        opens[11],
+        captures[6],
+        captures[11],
+        reads[500],
+        reads[949],
+        s.state().present.capacity(),
+        std::mem::size_of::<(Hash, Loc)>()
+    );
+}
+
+#[test]
+fn read_view_pins_only_used_handles_and_releases_them_on_drop() {
+    let tmp = TempDir::new("pack-view-handles");
+    let s = open(tmp.path(), 1024);
+    s.put(b"object").unwrap();
+    let file = s.state().segs[&1].file.clone();
+    let before = Arc::strong_count(&file);
+    let view = s.read_view().unwrap();
+    assert_eq!(Arc::strong_count(&file), before + 1);
+    let nested = view.read_view().unwrap();
+    assert_eq!(Arc::strong_count(&file), before + 2);
+    drop(view);
+    assert_eq!(Arc::strong_count(&file), before + 1);
+    drop(nested);
+    assert_eq!(Arc::strong_count(&file), before);
+}
+
+#[test]
+fn read_view_is_stable_during_concurrent_writer_reclamation() {
+    let tmp = TempDir::new("pack-view-concurrent");
+    let s = open(tmp.path(), 1024);
+    let original = objects(41, 12);
+    for bytes in &original {
+        s.put(bytes).unwrap();
+    }
+    let view = s.read_view().unwrap();
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for i in 0..16 {
+                s.clear().unwrap();
+                s.put(&[i; 300]).unwrap();
+                s.compact().unwrap();
+                std::thread::yield_now();
+            }
+        });
+        start.wait();
+        for _ in 0..32 {
+            object_store_read(&*view, &original);
+            std::thread::yield_now();
+        }
+    });
+    object_store_read(&*view, &original);
+}
+
+#[test]
+fn read_view_reports_corruption_without_changing_membership() {
+    let tmp = TempDir::new("pack-view-corrupt");
+    let s = open(tmp.path(), 1024);
+    let id = s.put(b"object bytes").unwrap();
+    let view = s.read_view().unwrap();
+    let file = OpenOptions::new()
+        .write(true)
+        .open(tmp.path().join(seg_name(1)))
+        .unwrap();
+    crate::os::write_all_at(&file, b"!", HEADER as u64).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(view.get(&id), Err(Error::Corrupt(x)) if x == id));
+        assert!(view.has(&id).unwrap());
+        assert_eq!(view.ids().unwrap(), vec![id]);
+    }
+    assert!(
+        !tmp.path().join(DAMAGED).exists(),
+        "read view never marks or repairs source"
+    );
+}
+
+#[test]
 fn reopening_keeps_everything_across_segments() {
     let tmp = TempDir::new("pack");
     let objs = objects(1, 300);

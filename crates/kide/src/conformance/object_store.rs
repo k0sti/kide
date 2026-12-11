@@ -11,7 +11,7 @@ type Check = fn(&dyn ObjectStore);
 
 /// Runs every check, each on a new, empty store from `make`.
 pub fn object_store(make: &dyn Fn() -> Box<dyn ObjectStore>) {
-    let checks: [(&str, Check); 12] = [
+    let checks: [(&str, Check); 13] = [
         ("put then get", put_then_get),
         ("put is idempotent", put_idempotent),
         ("get of an unknown id", get_unknown),
@@ -24,11 +24,50 @@ pub fn object_store(make: &dyn Fn() -> Box<dyn ObjectStore>) {
         ("sync and compact change no content", sync_and_compact),
         ("clear removes everything; the store stays usable", clear),
         ("300 objects round-trip", many),
+        ("immutable read views", read_views),
     ];
     for (name, check) in checks {
         eprintln!("object_store: {name}");
         check(&*make());
     }
+    let view = {
+        let source = make();
+        source.put(b"outlives source").unwrap();
+        source.read_view().unwrap()
+    };
+    object_store_read(&*view, &[b"outlives source".to_vec()]);
+}
+
+fn read_views(s: &dyn ObjectStore) {
+    let a = b"original object".to_vec();
+    let b = b"another original".to_vec();
+    let id = s.put(&a).unwrap();
+    s.put(&b).unwrap();
+    let view = s.read_view().unwrap();
+    let nested = view.read_view().unwrap();
+    s.remove(&id).unwrap();
+    s.put(b"later object").unwrap();
+    s.compact().unwrap();
+    object_store_read(&*view, &[a.clone(), b.clone()]);
+    s.clear().unwrap();
+    s.put(b"after clear").unwrap();
+    s.sync().unwrap();
+    object_store_read(&*nested, &[a.clone(), b.clone()]);
+    for frozen in [&*view, &*nested] {
+        assert!(matches!(frozen.put(b"refused"), Err(Error::Invalid(_))));
+        assert!(matches!(frozen.put(&a), Err(Error::Invalid(_))));
+        assert!(matches!(frozen.put_known(&id, &a), Err(Error::Invalid(_))));
+        assert!(matches!(frozen.remove(&id), Err(Error::Invalid(_))));
+        assert!(matches!(
+            frozen.remove(&h(b"absent")),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(frozen.clear(), Err(Error::Invalid(_))));
+        object_store_read(frozen, &[a.clone(), b.clone()]);
+    }
+    s.clear().unwrap();
+    let empty = s.read_view().unwrap();
+    assert!(matches!(empty.clear(), Err(Error::Invalid(_))));
 }
 
 /// The read half of the suite, for a read-only view: `store` holds exactly
@@ -221,10 +260,18 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         unchecked: bool,
+        read_only: bool,
         map: Mutex<HashMap<Hash, Vec<u8>>>,
     }
 
     impl ObjectStore for Fake {
+        fn read_view(&self) -> Result<std::sync::Arc<dyn ObjectStore>> {
+            Ok(std::sync::Arc::new(Self {
+                unchecked: self.unchecked,
+                read_only: true,
+                map: Mutex::new(self.map.lock().unwrap().clone()),
+            }))
+        }
         fn has(&self, id: &Hash) -> Result<bool> {
             Ok(self.map.lock().unwrap().contains_key(id))
         }
@@ -233,11 +280,17 @@ mod tests {
             map.get(id).cloned().ok_or(Error::NotFound(*id))
         }
         fn put(&self, bytes: &[u8]) -> Result<Hash> {
+            if self.read_only {
+                return crate::error::invalid("read-only");
+            }
             let id = h(bytes);
             self.map.lock().unwrap().insert(id, bytes.to_vec());
             Ok(id)
         }
         fn put_known(&self, id: &Hash, bytes: &[u8]) -> Result<()> {
+            if self.read_only {
+                return crate::error::invalid("read-only");
+            }
             if !self.unchecked && h(bytes) != *id {
                 return Err(Error::Corrupt(*id));
             }
@@ -245,11 +298,21 @@ mod tests {
             Ok(())
         }
         fn remove(&self, id: &Hash) -> Result<()> {
+            if self.read_only {
+                return crate::error::invalid("read-only");
+            }
             self.map.lock().unwrap().remove(id);
             Ok(())
         }
         fn ids(&self) -> Result<Vec<Hash>> {
             Ok(self.map.lock().unwrap().keys().copied().collect())
+        }
+        fn clear(&self) -> Result<()> {
+            if self.read_only {
+                return crate::error::invalid("read-only");
+            }
+            self.map.lock().unwrap().clear();
+            Ok(())
         }
     }
 

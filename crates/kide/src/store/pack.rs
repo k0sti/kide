@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// A new segment starts when the next record would take the newest past this.
 pub const SEGMENT_MAX: u64 = 64 << 20;
@@ -227,6 +227,9 @@ impl PackStore {
     }
 
     fn insert(&self, id: &Hash, bytes: &[u8]) -> Result<()> {
+        if !self.writable {
+            return invalid("the pack store is open read-only");
+        }
         let mut st = self.state();
         if st.present.contains_key(id) {
             return Ok(());
@@ -433,6 +436,37 @@ fn check_tail(dir: &Path, st: &mut State, point: (u32, u64)) -> Result<(Vec<u8>,
 }
 
 impl ObjectStore for PackStore {
+    fn read_view(&self) -> Result<Arc<dyn ObjectStore>> {
+        let st = self.state();
+        let present = st.present.clone();
+        let used: BTreeSet<_> = present.values().map(|loc| loc.seg).collect();
+        let segs = st
+            .segs
+            .iter()
+            .filter(|(n, _)| used.contains(n))
+            .map(|(n, s)| {
+                (
+                    *n,
+                    Segment {
+                        file: s.file.clone(),
+                        size: s.size,
+                        live: s.live,
+                    },
+                )
+            })
+            .collect();
+        Ok(Arc::new(Self {
+            dir: self.dir.clone(),
+            max: self.max,
+            writable: false,
+            fsync: false,
+            state: Mutex::new(State {
+                present,
+                segs,
+                ..State::default()
+            }),
+        }))
+    }
     /// Deletes every segment, the index and the synced point.
     fn clear(&self) -> Result<()> {
         let mut st = self.state();
@@ -470,6 +504,9 @@ impl ObjectStore for PackStore {
     }
 
     fn put_known(&self, id: &Hash, bytes: &[u8]) -> Result<()> {
+        if !self.writable {
+            return invalid("the pack store is open read-only");
+        }
         if h(bytes) != *id {
             return Err(Error::Corrupt(*id));
         }
@@ -478,6 +515,9 @@ impl ObjectStore for PackStore {
 
     fn remove(&self, id: &Hash) -> Result<()> {
         let mut st = self.state();
+        if !self.writable {
+            return invalid("the pack store is open read-only");
+        }
         if !st.present.contains_key(id) {
             return Ok(());
         }

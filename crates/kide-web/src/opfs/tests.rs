@@ -19,7 +19,7 @@ async fn open(name: &str) -> OpfsStore {
 #[wasm_bindgen_test]
 async fn conformance() {
     let mut stores = Vec::new();
-    for _ in 0..12 {
+    for _ in 0..14 {
         stores.push(open(&unique("conformance")).await);
     }
     let stores = RefCell::new(stores);

@@ -138,7 +138,7 @@ mod tests {
         }
     }
 
-    fn manifest(s: &MemStore, entries: &[PathEntry]) -> Hash {
+    fn manifest(s: &dyn ObjectStore, entries: &[PathEntry]) -> Hash {
         build_manifest(entries, &mut |id, b| s.put_known(id, b))
             .unwrap()
             .id
@@ -162,10 +162,24 @@ mod tests {
     }
 
     /// A store that counts reads.
-    #[derive(Default)]
-    struct Counting(MemStore, std::sync::atomic::AtomicUsize);
+    struct Counting(
+        std::sync::Arc<dyn ObjectStore>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    );
+
+    impl Default for Counting {
+        fn default() -> Self {
+            Self(std::sync::Arc::new(MemStore::new()), Default::default())
+        }
+    }
 
     impl ObjectStore for Counting {
+        fn read_view(&self) -> Result<std::sync::Arc<dyn ObjectStore>> {
+            Ok(std::sync::Arc::new(Self(
+                self.0.read_view()?,
+                self.1.clone(),
+            )))
+        }
         fn has(&self, id: &Hash) -> Result<bool> {
             self.0.has(id)
         }
@@ -185,6 +199,9 @@ mod tests {
         fn ids(&self) -> Result<Vec<Hash>> {
             self.0.ids()
         }
+        fn clear(&self) -> Result<()> {
+            self.0.clear()
+        }
     }
 
     #[test]
@@ -193,17 +210,17 @@ mod tests {
         let big: Vec<PathEntry> = (0..3000)
             .map(|i| entry(&format!("dir/file-{i:05}"), (i % 250) as u8))
             .collect();
-        let root = manifest(&s.0, &big);
+        let root = manifest(&*s.0, &big);
         let mut edited = big.clone();
         edited[1500].version = Hash([0xee; 32]);
-        let other = manifest(&s.0, &edited);
+        let other = manifest(&*s.0, &edited);
         assert!(compare(&s, &root, &root).unwrap().is_empty());
         let reads = s.1.swap(0, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(reads, 2, "the two roots only");
         let got = compare(&s, &root, &other).unwrap();
         assert_eq!(got.len(), 1);
         let reads = s.1.load(std::sync::atomic::Ordering::Relaxed);
-        let entries = crate::load::read_manifest(&s.0, &root).unwrap().len();
+        let entries = crate::load::read_manifest(&*s.0, &root).unwrap().len();
         assert!(
             reads < 20,
             "{reads} reads for one changed entry of {entries}"

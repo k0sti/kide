@@ -15,6 +15,13 @@ use std::sync::mpsc::SyncSender;
 /// Content-addressed storage (§4.1). Objects carry no type (A8): a store never
 /// parses them; it only checks that `H(bytes)` is the id.
 pub trait ObjectStore: Send + Sync {
+    /// Captures one immutable object generation. Later writes, removals,
+    /// compaction, clearing and dropping/reopening the source do not change
+    /// the view. `put`, `put_known`, `remove` and `clear` refuse with `Invalid`;
+    /// `sync` and `compact` are harmless no-ops. Nested views stay frozen.
+    /// Capture may fail with the original storage error. This is not a
+    /// transaction across separately opened stores or folder metadata.
+    fn read_view(&self) -> Result<Arc<dyn ObjectStore>>;
     /// Whether the object is stored. `Io` if the store cannot be read.
     fn has(&self, id: &Hash) -> Result<bool>;
     /// The object's bytes. `NotFound` if absent; `Corrupt` if the stored bytes

@@ -1,14 +1,17 @@
 //! An in-memory object store: for tests, and the staging of a pull in the
 //! browser.
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, invalid};
 use crate::hash::{Hash, h};
 use crate::iface::ObjectStore;
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Default)]
-pub struct MemStore(Mutex<HashMap<Hash, Vec<u8>>>);
+pub struct MemStore {
+    objects: Mutex<HashMap<Hash, Vec<u8>>>,
+    read_only: bool,
+}
 
 impl MemStore {
     pub fn new() -> MemStore {
@@ -17,11 +20,25 @@ impl MemStore {
 
     fn map(&self) -> MutexGuard<'_, HashMap<Hash, Vec<u8>>> {
         // A poisoned lock only means another thread panicked; the map is intact.
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.objects.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn writable(&self) -> Result<()> {
+        if self.read_only {
+            invalid("the object view is read-only")
+        } else {
+            Ok(())
+        }
     }
 }
 
 impl ObjectStore for MemStore {
+    fn read_view(&self) -> Result<Arc<dyn ObjectStore>> {
+        Ok(Arc::new(Self {
+            objects: Mutex::new(self.map().clone()),
+            read_only: true,
+        }))
+    }
     fn has(&self, id: &Hash) -> Result<bool> {
         Ok(self.map().contains_key(id))
     }
@@ -31,12 +48,14 @@ impl ObjectStore for MemStore {
     }
 
     fn put(&self, bytes: &[u8]) -> Result<Hash> {
+        self.writable()?;
         let id = h(bytes);
         self.map().entry(id).or_insert_with(|| bytes.to_vec());
         Ok(id)
     }
 
     fn put_known(&self, id: &Hash, bytes: &[u8]) -> Result<()> {
+        self.writable()?;
         if h(bytes) != *id {
             return Err(Error::Corrupt(*id));
         }
@@ -45,12 +64,19 @@ impl ObjectStore for MemStore {
     }
 
     fn remove(&self, id: &Hash) -> Result<()> {
+        self.writable()?;
         self.map().remove(id);
         Ok(())
     }
 
     fn ids(&self) -> Result<Vec<Hash>> {
         Ok(self.map().keys().copied().collect())
+    }
+
+    fn clear(&self) -> Result<()> {
+        self.writable()?;
+        self.map().clear();
+        Ok(())
     }
 }
 

@@ -137,6 +137,32 @@ for branches and joins; it is not timestamp ordering or a paginated query.
 tombstone has no content. Historical binary content may have been collected even
 while the record remains. Content equality never establishes move identity.
 
+## Retain an immutable object view
+
+`ObjectStore::read_view()` captures one object generation as an
+`Arc<dyn ObjectStore>`. Its membership and object locations stay fixed across
+the source's writes, removals, garbage collection, compaction, clearing and
+drop/reopen. Keep the returned Arc for related reads; calling `read_view` again
+captures another generation and can copy the whole index. Nested views remain
+frozen. `put`, `put_known`, `remove` and `clear` return `Invalid`, even for an
+idempotent write or an empty store; `sync` and `compact` are no-ops.
+
+Pack views retain the captured index and segment handles, without copying object
+bytes. Memory views copy their objects; OPFS views copy bytes because its segment
+files can be truncated and reused. Capture errors propagate. Reads still validate
+bytes and preserve `NotFound`, `Io` and `Corrupt`; a frozen view never repairs or
+drops a corrupt object. This is isolation from operations through the source
+store, not protection against external corruption or direct file modification.
+Release views promptly: old indexes and unlinked segment bytes remain retained
+until the last reader drops them.
+
+An object view does not atomically sample a folder's HEAD, path index or config,
+and conveys no application access rights. The application's writer owner must
+serialize those values with capture after a successful complete folder operation,
+and publish the matching bundle together. An independently opened read-only
+folder is not such a publication. Do not mix a later path index with an earlier
+object view, or treat a failed partial operation as a verified new generation.
+
 ## Disk layout changes
 
 A rename made outside the explicit API cannot subsequently be adopted as a move.
