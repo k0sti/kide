@@ -126,3 +126,77 @@ fn a_folder_of_another_format_is_incompatible() {
         "missing markers are never inferred or migrated"
     );
 }
+
+#[test]
+fn every_publication_is_recorded_in_the_feed_once() {
+    let tmp = TempDir::new("folder");
+    Folder::init(tmp.path()).unwrap();
+    let mut f = Folder::open_unsynced(tmp.path()).unwrap();
+    let empty = f.head;
+    let epoch = f.feed().unwrap().log().epoch;
+    assert_eq!(
+        f.feed().unwrap().log().last(),
+        Some((0, empty)),
+        "on opening"
+    );
+    f.set_head(Hash([7; 32])).unwrap();
+    f.set_head(Hash([7; 32])).unwrap();
+    f.set_head(Hash([8; 32])).unwrap();
+    assert_eq!(f.feed().unwrap().log().last(), Some((2, Hash([8; 32]))));
+    assert!(Folder::open_read_only(tmp.path()).unwrap().feed().is_none());
+    drop(f);
+    let f = Folder::open_unsynced(tmp.path()).unwrap();
+    let log = f.feed().unwrap().log().clone();
+    assert_eq!((log.epoch, log.first, log.roots.len()), (epoch, 0, 3));
+}
+
+#[test]
+fn a_head_written_without_its_record_is_recorded_on_opening() {
+    let tmp = TempDir::new("folder");
+    Folder::init(tmp.path()).unwrap();
+    let mut f = Folder::open_unsynced(tmp.path()).unwrap();
+    f.set_head(Hash([7; 32])).unwrap();
+    let epoch = f.feed().unwrap().log().epoch;
+    drop(f);
+    // A crash between HEAD and its record: the record is torn or absent.
+    let feed = tmp.path().join(".kide/feed");
+    let text = fs::read_to_string(&feed).unwrap();
+    let torn = &text[..text.len() - 10];
+    for cut in [torn, &text[..text.rfind("\n1 ").unwrap() + 1]] {
+        fs::write(&feed, cut).unwrap();
+        let f = Folder::open_unsynced(tmp.path()).unwrap();
+        let log = f.feed().unwrap().log().clone();
+        assert_eq!((log.epoch, log.last()), (epoch, Some((1, Hash([7; 32])))));
+    }
+}
+
+#[test]
+fn a_failed_record_is_completed_before_the_next_head_or_on_opening() {
+    let tmp = TempDir::new("folder");
+    Folder::init(tmp.path()).unwrap();
+    let mut f = Folder::open_unsynced(tmp.path()).unwrap();
+    let feed = tmp.path().join(".kide/feed");
+    let aside = tmp.path().join(".kide/feed-aside");
+    let (b, c) = (Hash([7; 32]), Hash([8; 32]));
+    let fail = || {
+        fs::rename(&feed, &aside).unwrap();
+        fs::create_dir(&feed).unwrap();
+    };
+    let heal = || {
+        fs::remove_dir(&feed).unwrap();
+        fs::rename(&aside, &feed).unwrap();
+    };
+    fail();
+    assert!(f.set_head(b).is_err(), "HEAD is written, its record is not");
+    assert_eq!(f.head, b);
+    heal();
+    f.set_head(c).unwrap();
+    let roots = f.feed().unwrap().log().roots.clone();
+    assert_eq!(roots[1..], [b, c], "the later publication does not skip it");
+    fail();
+    assert!(f.set_head(b).is_err());
+    drop(f);
+    heal();
+    let f = Folder::open_unsynced(tmp.path()).unwrap();
+    assert_eq!(f.feed().unwrap().log().last(), Some((3, b)));
+}

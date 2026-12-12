@@ -60,11 +60,15 @@ fn retained_roots_keep_old_content_until_keep_days() {
     let now = now_secs();
     let r = gc(&fx.folder, now).unwrap();
     assert_eq!((r.removed, r.roots_dropped), (0, 0), "{r:?}");
+    let feed = |fx: &Fx| fx.folder.feed().unwrap().log().clone();
+    assert_eq!((feed(&fx).first, feed(&fx).roots.len()), (0, 5));
 
     let later = now + 31 * DAY;
     let r = gc(&fx.folder, later).unwrap();
     assert_eq!(r.roots_dropped, 4);
     assert!(fx.folder.roots().unwrap().is_empty());
+    let head = fx.folder.head;
+    assert_eq!((feed(&fx).first, feed(&fx).roots), (4, vec![head]), "§5.9");
     // Two old contents of f and three old manifests, a node and a chunk
     // each, and the empty manifest of init, a node.
     assert_eq!(r.removed, 2 * 2 + 3 * 2 + 1, "{r:?}");

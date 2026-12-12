@@ -1,14 +1,17 @@
-//! `kide gc` (§5.7): drops retained roots older than `keep_days`, keeps
-//! what `HEAD` and the remaining roots need, removes every other object,
-//! clears `staging/`, deletes trash older than `trash_days` and syncs the
-//! store. Needs the lock, which a running daemon holds.
+//! `kide gc` (§5.7): drops retained roots older than `keep_days` and the
+//! feed records before them (§5.9), keeps what `HEAD` and the remaining
+//! roots need, removes every other object, clears `staging/`, deletes
+//! trash older than `trash_days` and syncs the store. Needs the lock,
+//! which a running daemon holds.
 
 use super::Folder;
 use super::net::Manifests;
 use super::roots;
 use crate::error::Result;
 use crate::gc::collect;
+use crate::hash::Hash;
 use crate::iface::ObjectStore;
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -33,6 +36,10 @@ pub fn gc(folder: &Folder, now: u64) -> Result<GcReport> {
     let horizon = now.saturating_sub(folder.config.keep_days * DAY);
     let (mut keep, roots_dropped) = roots::prune(&kide.join("roots"), horizon, folder.fsync)?;
     keep.push(folder.head);
+    if let Some(feed) = folder.feed() {
+        let retained: HashSet<Hash> = keep.iter().copied().collect();
+        feed.log().retain(&|r| retained.contains(r))?;
+    }
     let c = collect(&*folder.store, &Manifests, &keep, false)?;
     let staging = folder.staging()?;
     let unstaged = staging.ids()?.len();

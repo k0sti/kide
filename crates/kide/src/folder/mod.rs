@@ -8,6 +8,7 @@ pub mod apply;
 pub mod checkout;
 pub mod compare;
 pub mod config;
+pub mod feed;
 pub mod gc;
 pub mod guard;
 pub mod index;
@@ -26,7 +27,7 @@ pub mod verify;
 pub mod watch;
 
 use crate::error::{Error, Result, invalid};
-use crate::file::write_atomic;
+use crate::file::{sync_dir, write_atomic};
 use crate::format::FORMAT;
 use crate::format::content::write_content;
 use crate::hash::Hash;
@@ -35,6 +36,7 @@ use crate::store::{DAMAGED, PackStore};
 use crate::time::now_secs;
 use crate::workspace::PlainFolder;
 use config::{Config, Mode, TEMPLATE};
+use feed::log::Log;
 use index::Index;
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
@@ -56,6 +58,8 @@ pub struct Folder {
     pub deletions: guard::Deletions,
     fsync: bool,
     lock: Option<File>,
+    /// The change feed: a writable folder's only.
+    feed: Option<feed::Shared>,
 }
 
 impl Drop for Folder {
@@ -147,6 +151,10 @@ impl Folder {
             true => guard::Deletions::Allowed,
             false => guard::Deletions::Guarded,
         };
+        let feed = match lock {
+            Some(_) => Some(feed::Shared::new(Log::open(&kide.join("feed"), fsync)?)),
+            None => None,
+        };
         let mut folder = Folder {
             root: config.folder.as_ref().map_or(dir.into(), |f| dir.join(f)),
             state: kide.clone(),
@@ -157,10 +165,13 @@ impl Folder {
             deletions,
             fsync,
             lock,
+            feed,
         };
-        if folder.lock.is_some() {
+        if let Some(feed) = folder.feed.clone() {
             let ws = folder.workspace();
             moves::recover(&mut folder, &ws)?;
+            // A crash after writing HEAD left its record out.
+            feed.record(folder.head)?;
         }
         Ok(folder)
     }
@@ -210,10 +221,14 @@ impl Folder {
     }
 
     /// The move recovery path also publishes, while its intent is present.
+    /// `HEAD` and its feed record (§5.9) are one publication: the record
+    /// follows `HEAD`, and a record left out by a failure is completed
+    /// before the next `HEAD` and on opening.
     fn publish_head(&mut self, head: Hash) -> Result<()> {
-        if self.lock.is_none() {
+        let Some(feed) = self.feed.clone() else {
             return invalid("the folder is open read-only");
-        }
+        };
+        feed.record(self.head)?;
         self.store.sync()?;
         let roots = self.kide().join("roots");
         roots::append(&roots, now_secs(), &self.head, self.fsync)?;
@@ -222,8 +237,17 @@ impl Folder {
             head_line(&head).as_bytes(),
             self.fsync,
         )?;
+        if self.fsync {
+            sync_dir(&self.kide())?; // the new HEAD is durable before its record
+        }
         self.head = head;
+        feed.record(head)?;
         Ok(())
+    }
+
+    /// The change feed (§5.9): `None` for a read-only folder.
+    pub fn feed(&self) -> Option<&feed::Shared> {
+        self.feed.as_ref()
     }
 
     /// Whether the store dropped a corrupt object (§4.1) since the last
