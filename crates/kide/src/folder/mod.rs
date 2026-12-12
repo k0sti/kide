@@ -60,6 +60,8 @@ pub struct Folder {
     lock: Option<File>,
     /// The change feed: a writable folder's only.
     feed: Option<feed::Shared>,
+    /// Whether `HEAD` is known durable and recorded in the feed (§5.9).
+    settled: bool,
 }
 
 impl Drop for Folder {
@@ -118,19 +120,7 @@ impl Folder {
 
     fn open_with(dir: &Path, fsync: bool) -> Result<Folder> {
         let kide = kide_dir(dir)?;
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(kide.join("lock"))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                let m = format!("{} is locked by another process", dir.display());
-                return Err(Error::Unavailable(m));
-            }
-            Err(TryLockError::Error(e)) => return Err(e.into()),
-        }
+        let lock = take_lock(&kide, dir)?;
         let store = PackStore::open(kide.join("objects"))?;
         let store = if fsync { store } else { store.without_fsync() };
         Folder::load(kide, Arc::new(store), fsync, Some(lock))
@@ -166,12 +156,13 @@ impl Folder {
             fsync,
             lock,
             feed,
+            settled: false,
         };
-        if let Some(feed) = folder.feed.clone() {
+        if folder.feed.is_some() {
             let ws = folder.workspace();
             moves::recover(&mut folder, &ws)?;
-            // A crash after writing HEAD left its record out.
-            feed.record(folder.head)?;
+            // A crash after writing HEAD may have left its record out.
+            folder.settle()?;
         }
         Ok(folder)
     }
@@ -222,13 +213,13 @@ impl Folder {
 
     /// The move recovery path also publishes, while its intent is present.
     /// `HEAD` and its feed record (§5.9) are one publication: the record
-    /// follows `HEAD`, and a record left out by a failure is completed
-    /// before the next `HEAD` and on opening.
+    /// follows a durable `HEAD`, and a publication left unsettled by a
+    /// failure is settled before the next `HEAD` and on opening.
     fn publish_head(&mut self, head: Hash) -> Result<()> {
-        let Some(feed) = self.feed.clone() else {
+        if self.feed.is_none() {
             return invalid("the folder is open read-only");
-        };
-        feed.record(self.head)?;
+        }
+        self.settle()?;
         self.store.sync()?;
         let roots = self.kide().join("roots");
         roots::append(&roots, now_secs(), &self.head, self.fsync)?;
@@ -237,12 +228,36 @@ impl Folder {
             head_line(&head).as_bytes(),
             self.fsync,
         )?;
-        if self.fsync {
-            sync_dir(&self.kide())?; // the new HEAD is durable before its record
-        }
+        // The file holds it now, durable or not.
         self.head = head;
-        feed.record(head)?;
+        self.settled = false;
+        self.settle()
+    }
+
+    /// Makes `HEAD` durable with its directory entry, then records it.
+    fn settle(&mut self) -> Result<()> {
+        let Some(feed) = self.feed.clone().filter(|_| !self.settled) else {
+            return Ok(());
+        };
+        feed::fault::at("head-dir")?;
+        if self.fsync {
+            sync_dir(&self.kide())?;
+        }
+        feed.record(self.head)?;
+        self.settled = true;
         Ok(())
+    }
+
+    /// Moves the change feed of the folder at `dir` aside as evidence, so
+    /// that the next opening starts a new epoch (§5.9): for a feed that is
+    /// `Refused` as malformed. Takes the lock. Returns the evidence's path,
+    /// `None` if there was no feed.
+    pub fn reset_feed(dir: &Path) -> Result<Option<PathBuf>> {
+        let kide = kide_dir(dir)?;
+        let lock = take_lock(&kide, dir)?;
+        let r = feed::log::reset(&kide.join("feed"));
+        lock.unlock()?;
+        r
     }
 
     /// The change feed (§5.9): `None` for a read-only folder.
@@ -268,6 +283,23 @@ impl Folder {
     /// The retained earlier roots (§5.4, §5.7): unix time and root.
     pub fn roots(&self) -> Result<Vec<(u64, Hash)>> {
         roots::read(&self.kide().join("roots"))
+    }
+}
+
+/// Takes `.kide/lock`: `Unavailable` while another process holds it.
+fn take_lock(kide: &Path, dir: &Path) -> Result<File> {
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(kide.join("lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => {
+            let m = format!("{} is locked by another process", dir.display());
+            Err(Error::Unavailable(m))
+        }
+        Err(TryLockError::Error(e)) => Err(e.into()),
     }
 }
 

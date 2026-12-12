@@ -1,10 +1,11 @@
 //! `.kide/feed` (§5.4, §5.9): the folder's published roots in order. A
-//! header line `kide-feed <epoch hex> <first number>`, then one line per publication: its
-//! sequence number, its root and a check of both under the epoch. A torn
-//! last line is ignored and cut off before the next append. A missing feed
-//! starts a new epoch; a malformed one is kept aside as evidence and a new
-//! epoch starts, since its continuity cannot be proven.
+//! header line `kide-feed <epoch hex> <first number>`, then one line per
+//! publication: its sequence number, its root and a check of both under
+//! the epoch. A torn last line is ignored and cut off before the next
+//! append. A missing feed starts a new epoch; a malformed one is
+//! `Refused` until it is reset (`reset`), which keeps it as evidence.
 
+use super::fault;
 use crate::error::{Error, Result};
 use crate::file::{read_or_empty, sync_dir, write_atomic};
 use crate::hash::{Hash, from_hex, h, to_hex};
@@ -22,79 +23,69 @@ pub type Epoch = [u8; 16];
 /// The feed's records in memory: `roots[i]` was published as `first + i`.
 /// Only records known to be durable are held.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Log {
+pub(crate) struct Log {
     path: PathBuf,
-    pub epoch: Epoch,
-    pub first: u64,
-    pub roots: Vec<Hash>,
+    pub(crate) epoch: Epoch,
+    pub(crate) first: u64,
+    pub(crate) roots: Vec<Hash>,
     fsync: bool,
-    /// An append failed: the file may hold more than memory, so it is
-    /// read again before the next append.
+    /// A write failed with an uncertain outcome: the file may differ from
+    /// memory, so it is read again and made durable before the next write.
     fenced: bool,
 }
 
 impl Log {
-    /// Reads the feed at `path`, or starts a new epoch with no records.
-    pub fn open(path: &Path, fsync: bool) -> Result<Log> {
-        let read = match parse(&read_or_empty(path)?) {
-            Parsed::Feed(epoch, first, roots) => Some((epoch, first, roots)),
-            Parsed::Missing => None,
+    /// Reads the feed at `path`, or starts a new epoch with no records if
+    /// there is none. `Refused` if it is malformed: see `reset`.
+    pub(crate) fn open(path: &Path, fsync: bool) -> Result<Log> {
+        let (epoch, first, roots) = match parse(&read_or_empty(path)?) {
+            Parsed::Feed(epoch, first, roots) => (epoch, first, roots),
             Parsed::Malformed(why) => {
-                let aside = path.with_extension(format!("bad-{}", now_secs()));
-                fs::rename(path, &aside)?;
-                eprintln!(
-                    "kide: {}: {why}; kept as {}",
-                    path.display(),
-                    aside.display()
-                );
-                None
+                return Err(Error::Refused(format!(
+                    "{}: {why}; reset the feed to start a new epoch",
+                    path.display()
+                )));
             }
-        };
-        let fresh = read.is_none();
-        let (epoch, first, roots) = match read {
-            Some(r) => r,
-            None => {
+            Parsed::Missing => {
                 let mut epoch = [0; 16];
                 getrandom::fill(&mut epoch).map_err(std::io::Error::other)?;
                 crate::log!("feed {}: new epoch {}", path.display(), to_hex(&epoch));
-                (epoch, 0, Vec::new())
+                let log = Log::new(path, fsync, epoch, 0, Vec::new());
+                log.write(&log.text())?;
+                return Ok(log);
             }
         };
-        let log = Log {
+        Ok(Log::new(path, fsync, epoch, first, roots))
+    }
+
+    fn new(path: &Path, fsync: bool, epoch: Epoch, first: u64, roots: Vec<Hash>) -> Log {
+        Log {
             path: path.into(),
             epoch,
             first,
             roots,
             fsync,
             fenced: false,
-        };
-        if fresh {
-            log.rewrite()?;
         }
-        Ok(log)
     }
 
     /// The sequence number and root of the last record, if any.
-    pub fn last(&self) -> Option<(u64, Hash)> {
+    pub(crate) fn last(&self) -> Option<(u64, Hash)> {
         let root = *self.roots.last()?;
         Some((self.first + self.roots.len() as u64 - 1, root))
     }
 
     /// The root published as `seq`, if still retained.
-    pub fn root(&self, seq: u64) -> Option<Hash> {
+    pub(crate) fn root(&self, seq: u64) -> Option<Hash> {
         let i = seq.checked_sub(self.first)?;
         self.roots.get(usize::try_from(i).ok()?).copied()
     }
 
     /// Appends `root` unless it is already the last record; durable on
     /// return. Returns the sequence number of the last record.
-    pub fn record(&mut self, root: Hash) -> Result<u64> {
+    pub(crate) fn record(&mut self, root: Hash) -> Result<u64> {
         if self.fenced {
-            // Whatever the failed append left is read, then made durable.
-            *self = Log::open(&self.path, self.fsync)?;
-            if self.fsync {
-                File::open(&self.path)?.sync_all()?;
-            }
+            self.unfence()?;
         }
         if let Some((seq, _)) = self.last().filter(|l| l.1 == root) {
             return Ok(seq);
@@ -110,32 +101,86 @@ impl Log {
     }
 
     /// Drops the oldest records up to the first of the longest run at the
-    /// end whose roots `keep` holds; returns how many were dropped.
-    pub fn retain(&mut self, keep: &dyn Fn(&Hash) -> bool) -> Result<usize> {
+    /// end whose roots `keep` holds; returns how many were dropped. Memory
+    /// changes only once the file has.
+    pub(crate) fn retain(&mut self, keep: &dyn Fn(&Hash) -> bool) -> Result<usize> {
+        if self.fenced {
+            self.unfence()?;
+        }
         let run = self.roots.iter().rev().take_while(|r| keep(r)).count();
         let dropped = self.roots.len() - run;
-        if dropped > 0 {
-            self.roots.drain(..dropped);
-            self.first += dropped as u64;
-            self.rewrite()?;
+        if dropped == 0 {
+            return Ok(0);
         }
+        let mut next = self.clone();
+        next.roots.drain(..dropped);
+        next.first += dropped as u64;
+        if let Err(e) = next.write(&next.text()) {
+            self.fenced = true;
+            return Err(e);
+        }
+        *self = next;
         Ok(dropped)
     }
 
-    /// Writes the file whole: header and records, made durable with its
-    /// directory entry.
-    fn rewrite(&self) -> Result<()> {
+    /// Whatever a failed write left is read and made durable before it is
+    /// believed; until then the fence stays.
+    fn unfence(&mut self) -> Result<()> {
+        let read = Log::open(&self.path, self.fsync)?;
+        fault::at("feed-resync")?;
+        File::open(&self.path)?.sync_all()?;
+        *self = read;
+        Ok(())
+    }
+
+    fn text(&self) -> String {
         let mut text = format!("{MAGIC} {} {}\n", to_hex(&self.epoch), self.first);
         for (i, r) in self.roots.iter().enumerate() {
             let seq = self.first + i as u64;
             text.push_str(&format!("{seq} {r} {}\n", check(&self.epoch, seq, r)));
         }
+        text
+    }
+
+    /// Writes the file whole, made durable with its directory entry.
+    fn write(&self, text: &str) -> Result<()> {
+        fault::at("feed-write")?;
         write_atomic(&self.path, text.as_bytes(), self.fsync)?;
+        fault::at("feed-write-dir")?;
         match (self.fsync, self.path.parent()) {
             (true, Some(dir)) => sync_dir(dir),
             _ => Ok(()),
         }
     }
+}
+
+/// Moves a malformed or unwanted feed at `path` aside as evidence, under a
+/// name no earlier evidence has, so the next opening starts a new epoch.
+/// Returns the evidence's path, or `None` if there was no feed.
+pub(crate) fn reset(path: &Path) -> Result<Option<PathBuf>> {
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let secs = now_secs();
+    let mut n = 0u32;
+    let aside = loop {
+        let name = format!("feed.bad-{secs}-{n}");
+        let aside = path.with_file_name(name);
+        if !aside.try_exists()? {
+            break aside;
+        }
+        n += 1;
+    };
+    fs::rename(path, &aside)?;
+    if let Some(dir) = path.parent() {
+        sync_dir(dir)?;
+    }
+    crate::log!(
+        "feed {}: reset, kept as {}",
+        path.display(),
+        aside.display()
+    );
+    Ok(Some(aside))
 }
 
 /// Eight hex digits binding a record to its epoch, number and root.
@@ -210,6 +255,7 @@ fn append(path: &Path, line: &str, fsync: bool) -> Result<()> {
         f.set_len(end)?;
     }
     crate::os::write_all_at(&f, line.as_bytes(), end)?;
+    fault::at("feed-append")?;
     if fsync {
         f.sync_all()?;
     }

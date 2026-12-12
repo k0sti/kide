@@ -40,6 +40,7 @@ pub fn gc(folder: &Folder, now: u64) -> Result<GcReport> {
         let retained: HashSet<Hash> = keep.iter().copied().collect();
         feed.log().retain(&|r| retained.contains(r))?;
     }
+    super::feed::fault::at("gc-collect")?;
     let c = collect(&*folder.store, &Manifests, &keep, false)?;
     let staging = folder.staging()?;
     let unstaged = staging.ids()?.len();

@@ -21,12 +21,27 @@ pub struct Differ {
 /// Every differing path of the manifests below `local` and `remote`, in
 /// path order. Both manifests must be stored.
 pub fn compare(store: &dyn ObjectStore, local: &Hash, remote: &Hash) -> Result<Vec<Differ>> {
-    let (mut a, mut b) = (Cursor::new(store, local)?, Cursor::new(store, remote)?);
+    Ok(compare_at_most(store, Some(local), remote, usize::MAX)?.unwrap_or_default())
+}
+
+/// `compare`, `local` `None` for no entries, or `None` as soon as more
+/// than `max` paths differ: the work stops there.
+pub fn compare_at_most(
+    store: &dyn ObjectStore,
+    local: Option<&Hash>,
+    remote: &Hash,
+    max: usize,
+) -> Result<Option<Vec<Differ>>> {
+    let mut a = match local {
+        Some(local) => Cursor::new(store, local)?,
+        None => Cursor::empty(store),
+    };
+    let mut b = Cursor::new(store, remote)?;
     let mut out = Vec::new();
     loop {
         if a.buf.is_empty() && b.buf.is_empty() {
             match (a.top(), b.top()) {
-                (None, None) => return Ok(out),
+                (None, None) => return Ok(Some(out)),
                 (Some(x), Some(y)) if x.0 == y.0 => {
                     a.items.pop(); // equal subtrees: equal entries
                     b.items.pop();
@@ -64,6 +79,9 @@ pub fn compare(store: &dyn ObjectStore, local: &Hash, remote: &Hash) -> Result<V
             Ordering::Equal => (a.buf.pop_front(), b.buf.pop_front()),
         };
         if local != remote {
+            if out.len() == max {
+                return Ok(None);
+            }
             let path = local.as_ref().or(remote.as_ref()).map(|e| e.path.clone());
             // One side is present: a buffer was non-empty.
             let path = path.unwrap_or_default();
@@ -92,6 +110,14 @@ impl<'a> Cursor<'a> {
             items: vec![(*root, level)],
             buf: VecDeque::new(),
         })
+    }
+
+    fn empty(store: &'a dyn ObjectStore) -> Cursor<'a> {
+        Cursor {
+            store,
+            items: Vec::new(),
+            buf: VecDeque::new(),
+        }
     }
 
     fn top(&self) -> Option<(Hash, u8)> {

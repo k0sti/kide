@@ -200,3 +200,51 @@ fn a_failed_record_is_completed_before_the_next_head_or_on_opening() {
     let f = Folder::open_unsynced(tmp.path()).unwrap();
     assert_eq!(f.feed().unwrap().log().last(), Some((3, b)));
 }
+
+#[test]
+fn a_head_not_made_durable_is_settled_before_the_next_head_or_on_opening() {
+    use super::feed::fault;
+    let tmp = TempDir::new("folder");
+    Folder::init(tmp.path()).unwrap();
+    let mut f = Folder::open_unsynced(tmp.path()).unwrap();
+    let (b, c, d) = (Hash([7; 32]), Hash([8; 32]), Hash([9; 32]));
+    let last = |f: &Folder| f.feed().unwrap().state().last;
+    // HEAD is renamed into place, then making its directory durable fails.
+    fault::arm("head-dir", 1);
+    assert!(f.set_head(b).is_err());
+    assert_eq!((f.head, last(&f)), (b, Some((0, f.roots().unwrap()[0].1))));
+    // Until b is settled, nothing more is written.
+    fault::arm("head-dir", 1);
+    assert!(f.set_head(c).is_err(), "b cannot be settled");
+    assert_eq!((f.head, last(&f).unwrap().0), (b, 0));
+    f.set_head(c).unwrap();
+    let roots = f.feed().unwrap().log().roots.clone();
+    assert_eq!(roots[1..], [b, c]);
+    fault::arm("head-dir", 1);
+    assert!(f.set_head(d).is_err());
+    drop(f);
+    let f = Folder::open_unsynced(tmp.path()).unwrap();
+    assert_eq!(last(&f), Some((3, d)), "settled on opening");
+}
+
+#[test]
+fn a_malformed_feed_refuses_opening_until_reset() {
+    let tmp = TempDir::new("folder");
+    Folder::init(tmp.path()).unwrap();
+    let f = Folder::open_unsynced(tmp.path()).unwrap();
+    let epoch = f.feed().unwrap().state().epoch;
+    drop(f);
+    let feed = tmp.path().join(".kide/feed");
+    fs::write(&feed, "kide-feed nonsense\n").unwrap();
+    let r = Folder::open_unsynced(tmp.path());
+    assert!(matches!(r, Err(Error::Refused(_))));
+    Folder::open_read_only(tmp.path()).unwrap();
+    let aside = Folder::reset_feed(tmp.path()).unwrap().unwrap();
+    assert_eq!(fs::read_to_string(aside).unwrap(), "kide-feed nonsense\n");
+    let f = Folder::open_unsynced(tmp.path()).unwrap();
+    assert_ne!(f.feed().unwrap().state().epoch, epoch);
+    assert!(matches!(
+        Folder::reset_feed(tmp.path()),
+        Err(Error::Unavailable(_))
+    ));
+}

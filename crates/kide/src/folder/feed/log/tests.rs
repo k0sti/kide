@@ -1,5 +1,6 @@
 use super::*;
 use crate::conformance::TempDir;
+use crate::folder::feed::fault;
 
 fn root(i: u8) -> Hash {
     Hash([i; 32])
@@ -54,7 +55,7 @@ fn a_torn_last_line_is_cut_and_the_epoch_kept() {
 }
 
 #[test]
-fn a_malformed_feed_is_kept_aside_and_a_new_epoch_starts() {
+fn a_malformed_feed_is_refused_until_reset_keeps_it_as_evidence() {
     let tmp = TempDir::new("feed");
     let mut log = Log::open(&feed(&tmp), false).unwrap();
     log.record(root(1)).unwrap();
@@ -63,6 +64,7 @@ fn a_malformed_feed_is_kept_aside_and_a_new_epoch_starts() {
     let lines: Vec<&str> = text.lines().collect();
     let swapped = format!("{}\n{}\n{}\n", lines[0], lines[2], lines[1]);
     let other_root = lines[2].replace(&root(2).to_hex(), &root(3).to_hex());
+    let mut evidence = Vec::new();
     for bad in [
         text.replace(" 0101", " zz01"),
         swapped,
@@ -71,17 +73,23 @@ fn a_malformed_feed_is_kept_aside_and_a_new_epoch_starts() {
         text[..10].to_string(),
     ] {
         fs::write(feed(&tmp), &bad).unwrap();
+        let r = Log::open(&feed(&tmp), false);
+        assert!(matches!(r, Err(Error::Refused(_))), "{r:?}");
+        assert_eq!(fs::read_to_string(feed(&tmp)).unwrap(), bad, "untouched");
+        let aside = reset(&feed(&tmp)).unwrap().unwrap();
+        assert_eq!(fs::read_to_string(&aside).unwrap(), bad);
         let fresh = Log::open(&feed(&tmp), false).unwrap();
         assert_ne!(fresh.epoch, log.epoch);
         assert_eq!(fresh.last(), None);
-        let kept = others(&tmp);
-        assert_eq!(kept.len(), 1, "{kept:?}");
-        assert_eq!(fs::read_to_string(tmp.path().join(&kept[0])).unwrap(), bad);
-        fs::remove_file(tmp.path().join(&kept[0])).unwrap();
+        evidence.push(aside);
     }
+    evidence.sort();
+    evidence.dedup();
+    assert_eq!(evidence.len(), 5, "no evidence overwritten in one second");
     fs::remove_file(feed(&tmp)).unwrap();
+    assert_eq!(reset(&feed(&tmp)).unwrap(), None);
     assert_ne!(Log::open(&feed(&tmp), false).unwrap().epoch, log.epoch);
-    assert!(others(&tmp).is_empty(), "a missing feed is no evidence");
+    assert_eq!(others(&tmp).len(), 5, "a missing feed is no evidence");
 }
 
 #[test]
@@ -91,13 +99,12 @@ fn records_of_another_epoch_do_not_check() {
     a.record(root(1)).unwrap();
     let a_text = fs::read_to_string(feed(&tmp)).unwrap();
     fs::remove_file(feed(&tmp)).unwrap();
-    let b = Log::open(&feed(&tmp), false).unwrap();
+    Log::open(&feed(&tmp), false).unwrap();
     let b_header = fs::read_to_string(feed(&tmp)).unwrap();
     let a_record = a_text.lines().nth(1).unwrap();
     fs::write(feed(&tmp), format!("{b_header}{a_record}\n")).unwrap();
-    let c = Log::open(&feed(&tmp), false).unwrap();
-    assert_ne!(c.epoch, b.epoch);
-    assert_eq!(c.last(), None);
+    let c = Log::open(&feed(&tmp), false);
+    assert!(matches!(c, Err(Error::Refused(_))), "{c:?}");
 }
 
 #[test]
@@ -105,27 +112,42 @@ fn a_failed_append_fences_until_the_file_is_read_again() {
     let tmp = TempDir::new("feed");
     let mut log = Log::open(&feed(&tmp), false).unwrap();
     log.record(root(1)).unwrap();
-    // The append fails after writing its line whole: it reached the file,
-    // not the log in memory.
-    let path = feed(&tmp);
-    let aside = tmp.path().join("aside");
-    let mut text = fs::read_to_string(&path).unwrap();
-    text.push_str(&format!(
-        "1 {} {}\n",
-        root(2),
-        check(&log.epoch, 1, &root(2))
-    ));
-    fs::write(&aside, &text).unwrap();
-    fs::remove_file(&path).unwrap();
-    fs::create_dir(&path).unwrap();
+    // The line reached the file whole; making it durable failed.
+    fault::arm("feed-append", 1);
     assert!(log.record(root(2)).is_err());
     assert_eq!(log.last(), Some((0, root(1))), "not acknowledged");
-    fs::remove_dir(&path).unwrap();
-    fs::rename(&aside, &path).unwrap();
+    // Reading it again is fine, making it durable fails twice more.
+    fault::arm("feed-resync", 2);
+    for _ in 0..2 {
+        assert!(log.record(root(2)).is_err());
+        assert_eq!(log.last(), Some((0, root(1))), "still not believed");
+    }
     assert_eq!(log.record(root(2)).unwrap(), 1, "read, not appended again");
     assert_eq!(log.record(root(3)).unwrap(), 2);
-    let again = Log::open(&path, false).unwrap();
+    let again = Log::open(&feed(&tmp), false).unwrap();
     assert_eq!(again.roots, [root(1), root(2), root(3)]);
+}
+
+#[test]
+fn a_failed_rewrite_changes_nothing_in_memory_and_fences() {
+    for point in ["feed-write", "feed-write-dir"] {
+        let tmp = TempDir::new("feed");
+        let mut log = Log::open(&feed(&tmp), false).unwrap();
+        for i in 1..=4 {
+            log.record(root(i)).unwrap();
+        }
+        let before = log.clone();
+        fault::arm(point, 1);
+        assert!(log.retain(&|r| *r != root(1)).is_err());
+        assert_eq!((log.first, &log.roots), (before.first, &before.roots));
+        // Before the rename the file is old, after it new: either way the
+        // next record reads it first.
+        let renamed = (point == "feed-write-dir") as u64;
+        assert_eq!(Log::open(&feed(&tmp), false).unwrap().first, renamed);
+        assert_eq!(log.record(root(9)).unwrap(), 4);
+        assert_eq!(log.first, renamed);
+        assert_eq!(Log::open(&feed(&tmp), false).unwrap(), log);
+    }
 }
 
 #[test]

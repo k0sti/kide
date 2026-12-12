@@ -1,29 +1,83 @@
 //! The folder's change feed (§5.9): its publications in order, for a
-//! follower that replays them read-only.
+//! follower that replays them read-only. The owner of the writable folder
+//! records every publication; `Feed` serves them to followers.
 
-pub mod log;
+pub mod cursor;
+pub mod effects;
+pub(crate) mod fault;
+pub(crate) mod log;
+pub mod notify;
+pub mod source;
+
+pub use cursor::Cursor;
+pub use effects::Effect;
+pub use log::Epoch;
+pub use notify::{Notice, Subscription};
+pub use source::{Changes, Clock, Feed, FeedError, FeedResult, Header, Limits, Page, PinId};
 
 use crate::error::Result;
 use crate::hash::Hash;
 use log::Log;
+use notify::Subscribers;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-/// The feed of a writable folder, shared between its owner, which records
-/// each publication, and the readers that serve it.
+/// The feed of a writable folder, shared between its owner, which alone
+/// records publications, and the readers that serve it.
 #[derive(Clone)]
-pub struct Shared(Arc<Mutex<Log>>);
+pub struct Shared(Arc<Inner>);
+
+struct Inner {
+    log: Mutex<Log>,
+    subscribers: Subscribers,
+}
+
+/// A copy of the feed's position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct State {
+    pub epoch: Epoch,
+    /// The sequence number of the oldest retained record.
+    pub first: u64,
+    /// The last record: its sequence number and root.
+    pub last: Option<(u64, Hash)>,
+}
 
 impl Shared {
     pub(super) fn new(log: Log) -> Shared {
-        Shared(Arc::new(Mutex::new(log)))
+        Shared(Arc::new(Inner {
+            log: Mutex::new(log),
+            subscribers: Subscribers::default(),
+        }))
     }
 
-    pub fn log(&self) -> MutexGuard<'_, Log> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    pub fn state(&self) -> State {
+        let log = self.log();
+        State {
+            epoch: log.epoch,
+            first: log.first,
+            last: log.last(),
+        }
     }
 
-    /// Records `root` as published unless it is already the last record.
+    pub(crate) fn log(&self) -> MutexGuard<'_, Log> {
+        // A poisoned lock only means another thread panicked: the log
+        // changes memory only after its file.
+        self.0.log.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn subscribers(&self) -> &Subscribers {
+        &self.0.subscribers
+    }
+
+    /// Records `root` as published unless it is already the last record,
+    /// then tells the subscribers of a new record.
     pub(super) fn record(&self, root: Hash) -> Result<u64> {
-        self.log().record(root)
+        let mut log = self.log();
+        let before = log.last();
+        let seq = log.record(root)?;
+        drop(log);
+        if before.map(|b| b.0) != Some(seq) {
+            self.subscribers().notify(seq);
+        }
+        Ok(seq)
     }
 }
