@@ -58,8 +58,11 @@ pub struct Folder {
     pub deletions: guard::Deletions,
     fsync: bool,
     lock: Option<File>,
-    /// The change feed: a writable folder's only.
+    /// The change feed, if enabled and readable: a writable folder's only.
     feed: Option<feed::Shared>,
+    /// Why an enabled feed is not in use: it could not be read or
+    /// recorded. Never a reason to refuse the folder (§5.9).
+    feed_problem: Option<String>,
     /// Whether `HEAD` is known durable and recorded in the feed (§5.9).
     settled: bool,
 }
@@ -141,10 +144,6 @@ impl Folder {
             true => guard::Deletions::Allowed,
             false => guard::Deletions::Guarded,
         };
-        let feed = match lock {
-            Some(_) => Some(feed::Shared::new(Log::open(&kide.join("feed"), fsync)?)),
-            None => None,
-        };
         let mut folder = Folder {
             root: config.folder.as_ref().map_or(dir.into(), |f| dir.join(f)),
             state: kide.clone(),
@@ -155,14 +154,16 @@ impl Folder {
             deletions,
             fsync,
             lock,
-            feed,
+            feed: None,
+            feed_problem: None,
             settled: false,
         };
-        if folder.feed.is_some() {
+        if folder.lock.is_some() {
+            folder.open_feed();
             let ws = folder.workspace();
             moves::recover(&mut folder, &ws)?;
             // A crash after writing HEAD may have left its record out.
-            folder.settle()?;
+            folder.settle();
         }
         Ok(folder)
     }
@@ -216,10 +217,10 @@ impl Folder {
     /// follows a durable `HEAD`, and a publication left unsettled by a
     /// failure is settled before the next `HEAD` and on opening.
     fn publish_head(&mut self, head: Hash) -> Result<()> {
-        if self.feed.is_none() {
+        if self.lock.is_none() {
             return invalid("the folder is open read-only");
         }
-        self.settle()?;
+        self.settle();
         self.store.sync()?;
         let roots = self.kide().join("roots");
         roots::append(&roots, now_secs(), &self.head, self.fsync)?;
@@ -231,26 +232,81 @@ impl Folder {
         // The file holds it now, durable or not.
         self.head = head;
         self.settled = false;
-        self.settle()
-    }
-
-    /// Makes `HEAD` durable with its directory entry, then records it.
-    fn settle(&mut self) -> Result<()> {
-        let Some(feed) = self.feed.clone().filter(|_| !self.settled) else {
-            return Ok(());
-        };
-        feed::fault::at("head-dir")?;
-        if self.fsync {
-            sync_dir(&self.kide())?;
-        }
-        feed.record(self.head)?;
-        self.settled = true;
+        self.settle();
         Ok(())
     }
 
-    /// Moves the change feed of the folder at `dir` aside as evidence, so
-    /// that the next opening starts a new epoch (§5.9): for a feed that is
-    /// `Refused` as malformed. Takes the lock. Returns the evidence's path,
+    /// Opens an enabled feed: one whose file exists. One that cannot be
+    /// read or is malformed is left as it is, as evidence, and only noted.
+    fn open_feed(&mut self) {
+        let path = self.kide().join("feed");
+        let opened = match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => Err(e.into()),
+            Ok(_) => Log::open(&path, self.fsync),
+        };
+        match opened {
+            Ok(log) => self.feed = Some(feed::Shared::new(log)),
+            Err(e) => self.feed_failed(&e),
+        }
+    }
+
+    fn feed_failed(&mut self, e: &Error) {
+        crate::log!("{}: change feed not in use: {e}", self.kide().display());
+        self.feed_problem = Some(e.to_string());
+    }
+
+    /// Makes `HEAD` durable with its directory entry, then records it. A
+    /// failure leaves the publication unrecorded and the folder working:
+    /// the next publication or opening records the `HEAD` of then (§5.9).
+    fn settle(&mut self) {
+        let Some(feed) = self.feed.clone().filter(|_| !self.settled) else {
+            return;
+        };
+        let recorded = feed::fault::at("head-dir")
+            .and_then(|()| match self.fsync {
+                true => sync_dir(&self.kide()),
+                false => Ok(()),
+            })
+            .and_then(|()| feed.record(self.head));
+        match recorded {
+            Ok(_) => {
+                self.settled = true;
+                self.feed_problem = None;
+            }
+            Err(e) => self.feed_failed(&e),
+        }
+    }
+
+    /// Enables the change feed (§5.9): a new epoch, starting with `HEAD`.
+    /// An enabled feed is opened with the folder from then on. `Refused`
+    /// for a feed that exists but is not in use: reset it first.
+    pub fn enable_feed(&mut self) -> Result<()> {
+        self.writable()?;
+        if self.feed.is_some() {
+            return Ok(());
+        }
+        let path = self.kide().join("feed");
+        if path.symlink_metadata().is_ok() {
+            let why = self.feed_problem.clone().unwrap_or_default();
+            return Err(Error::Refused(format!(
+                "the feed is not in use ({why}); reset it first"
+            )));
+        }
+        let log = Log::open(&path, self.fsync)?;
+        self.feed = Some(feed::Shared::new(log));
+        self.feed_problem = None;
+        self.settled = false;
+        self.settle();
+        match &self.feed_problem {
+            Some(why) => Err(Error::Unavailable(why.clone())),
+            None => Ok(()),
+        }
+    }
+
+    /// Moves the change feed of the folder at `dir` aside as evidence,
+    /// disabling it (§5.9): for a feed not in use, before `enable_feed`
+    /// starts a new epoch. Takes the lock. Returns the evidence's path,
     /// `None` if there was no feed.
     pub fn reset_feed(dir: &Path) -> Result<Option<PathBuf>> {
         let kide = kide_dir(dir)?;
@@ -260,9 +316,15 @@ impl Folder {
         r
     }
 
-    /// The change feed (§5.9): `None` for a read-only folder.
+    /// The change feed (§5.9): `None` unless it is enabled, readable and
+    /// the folder writable.
     pub fn feed(&self) -> Option<&feed::Shared> {
         self.feed.as_ref()
+    }
+
+    /// Why the enabled feed is not in use, or its last record failed.
+    pub fn feed_problem(&self) -> Option<&str> {
+        self.feed_problem.as_deref()
     }
 
     /// Whether the store dropped a corrupt object (§4.1) since the last

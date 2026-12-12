@@ -21,7 +21,8 @@ impl Fx {
     fn new() -> Fx {
         let tmp = TempDir::new("gc");
         Folder::init(tmp.path()).unwrap();
-        let folder = Folder::open_unsynced(tmp.path()).unwrap();
+        let mut folder = Folder::open_unsynced(tmp.path()).unwrap();
+        folder.enable_feed().unwrap();
         let ws = PlainFolder::new(tmp.path());
         Fx { tmp, folder, ws }
     }

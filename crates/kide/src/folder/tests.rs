@@ -127,17 +127,42 @@ fn a_folder_of_another_format_is_incompatible() {
     );
 }
 
+/// A writable folder with its feed enabled.
+fn with_feed(tmp: &TempDir) -> Folder {
+    Folder::init(tmp.path()).unwrap();
+    let mut f = Folder::open_unsynced(tmp.path()).unwrap();
+    f.enable_feed().unwrap();
+    f
+}
+
+#[test]
+fn a_folder_without_a_feed_never_makes_one() {
+    let tmp = TempDir::new("folder");
+    Folder::init(tmp.path()).unwrap();
+    let feed = tmp.path().join(".kide/feed");
+    let mut f = Folder::open_unsynced(tmp.path()).unwrap();
+    let head = f.head;
+    f.set_head(head).unwrap();
+    drop(f);
+    let f = Folder::open_unsynced(tmp.path()).unwrap();
+    crate::folder::gc::gc(&f, crate::time::now_secs() + 40 * 86_400).unwrap();
+    assert!(f.feed().is_none() && f.feed_problem().is_none());
+    assert!(
+        !feed.exists(),
+        "opening, writing, reopening and GC made none"
+    );
+}
+
 #[test]
 fn every_publication_is_recorded_in_the_feed_once() {
     let tmp = TempDir::new("folder");
-    Folder::init(tmp.path()).unwrap();
-    let mut f = Folder::open_unsynced(tmp.path()).unwrap();
+    let mut f = with_feed(&tmp);
     let empty = f.head;
     let epoch = f.feed().unwrap().log().epoch;
     assert_eq!(
         f.feed().unwrap().log().last(),
         Some((0, empty)),
-        "on opening"
+        "on enabling"
     );
     f.set_head(Hash([7; 32])).unwrap();
     f.set_head(Hash([7; 32])).unwrap();
@@ -145,16 +170,21 @@ fn every_publication_is_recorded_in_the_feed_once() {
     assert_eq!(f.feed().unwrap().log().last(), Some((2, Hash([8; 32]))));
     assert!(Folder::open_read_only(tmp.path()).unwrap().feed().is_none());
     drop(f);
-    let f = Folder::open_unsynced(tmp.path()).unwrap();
+    let mut f = Folder::open_unsynced(tmp.path()).unwrap();
     let log = f.feed().unwrap().log().clone();
     assert_eq!((log.epoch, log.first, log.roots.len()), (epoch, 0, 3));
+    f.enable_feed().unwrap();
+    assert_eq!(
+        f.feed().unwrap().log().epoch,
+        epoch,
+        "enabling again changes nothing"
+    );
 }
 
 #[test]
 fn a_head_written_without_its_record_is_recorded_on_opening() {
     let tmp = TempDir::new("folder");
-    Folder::init(tmp.path()).unwrap();
-    let mut f = Folder::open_unsynced(tmp.path()).unwrap();
+    let mut f = with_feed(&tmp);
     f.set_head(Hash([7; 32])).unwrap();
     let epoch = f.feed().unwrap().log().epoch;
     drop(f);
@@ -171,10 +201,9 @@ fn a_head_written_without_its_record_is_recorded_on_opening() {
 }
 
 #[test]
-fn a_failed_record_is_completed_before_the_next_head_or_on_opening() {
+fn a_failed_record_never_fails_the_publication() {
     let tmp = TempDir::new("folder");
-    Folder::init(tmp.path()).unwrap();
-    let mut f = Folder::open_unsynced(tmp.path()).unwrap();
+    let mut f = with_feed(&tmp);
     let feed = tmp.path().join(".kide/feed");
     let aside = tmp.path().join(".kide/feed-aside");
     let (b, c) = (Hash([7; 32]), Hash([8; 32]));
@@ -187,64 +216,157 @@ fn a_failed_record_is_completed_before_the_next_head_or_on_opening() {
         fs::rename(&aside, &feed).unwrap();
     };
     fail();
-    assert!(f.set_head(b).is_err(), "HEAD is written, its record is not");
-    assert_eq!(f.head, b);
+    f.set_head(b).unwrap();
+    assert!(f.feed_problem().is_some(), "noted, not refused");
     heal();
     f.set_head(c).unwrap();
+    assert!(f.feed_problem().is_none());
     let roots = f.feed().unwrap().log().roots.clone();
-    assert_eq!(roots[1..], [b, c], "the later publication does not skip it");
+    assert_eq!(roots[1..], [b, c], "the later publication records it first");
     fail();
-    assert!(f.set_head(b).is_err());
+    f.set_head(b).unwrap();
     drop(f);
     heal();
     let f = Folder::open_unsynced(tmp.path()).unwrap();
-    assert_eq!(f.feed().unwrap().log().last(), Some((3, b)));
+    assert_eq!(
+        f.feed().unwrap().log().last(),
+        Some((3, b)),
+        "recorded on opening"
+    );
 }
 
 #[test]
-fn a_head_not_made_durable_is_settled_before_the_next_head_or_on_opening() {
+fn a_head_not_made_durable_is_recorded_later_or_skipped() {
     use super::feed::fault;
     let tmp = TempDir::new("folder");
-    Folder::init(tmp.path()).unwrap();
-    let mut f = Folder::open_unsynced(tmp.path()).unwrap();
+    let mut f = with_feed(&tmp);
     let (b, c, d) = (Hash([7; 32]), Hash([8; 32]), Hash([9; 32]));
     let last = |f: &Folder| f.feed().unwrap().state().last;
-    // HEAD is renamed into place, then making its directory durable fails.
+    // HEAD is renamed into place, then making its directory durable fails:
+    // it is never recorded before it is durable.
     fault::arm("head-dir", 1);
-    assert!(f.set_head(b).is_err());
-    assert_eq!((f.head, last(&f)), (b, Some((0, f.roots().unwrap()[0].1))));
-    // Until b is settled, nothing more is written.
-    fault::arm("head-dir", 1);
-    assert!(f.set_head(c).is_err(), "b cannot be settled");
+    f.set_head(b).unwrap();
     assert_eq!((f.head, last(&f).unwrap().0), (b, 0));
     f.set_head(c).unwrap();
-    let roots = f.feed().unwrap().log().roots.clone();
-    assert_eq!(roots[1..], [b, c]);
+    assert_eq!(f.feed().unwrap().log().roots[1..], [b, c]);
     fault::arm("head-dir", 1);
-    assert!(f.set_head(d).is_err());
+    f.set_head(d).unwrap();
+    assert_eq!(last(&f).unwrap().0, 2, "d is not durable yet");
     drop(f);
     let f = Folder::open_unsynced(tmp.path()).unwrap();
-    assert_eq!(last(&f), Some((3, d)), "settled on opening");
+    assert_eq!(last(&f), Some((3, d)), "recorded on opening");
 }
 
 #[test]
-fn a_malformed_feed_refuses_opening_until_reset() {
+fn a_feed_not_in_use_never_stops_the_folder() {
     let tmp = TempDir::new("folder");
-    Folder::init(tmp.path()).unwrap();
-    let f = Folder::open_unsynced(tmp.path()).unwrap();
+    let f = with_feed(&tmp);
     let epoch = f.feed().unwrap().state().epoch;
     drop(f);
     let feed = tmp.path().join(".kide/feed");
-    fs::write(&feed, "kide-feed nonsense\n").unwrap();
-    let r = Folder::open_unsynced(tmp.path());
-    assert!(matches!(r, Err(Error::Refused(_))));
-    Folder::open_read_only(tmp.path()).unwrap();
+    let big = vec![b'x'; (8 << 20) + 1];
+    let bad: [(&str, &dyn Fn()); 3] = [
+        ("malformed", &|| {
+            fs::write(&feed, "kide-feed nonsense\n").unwrap()
+        }),
+        ("oversized", &|| fs::write(&feed, &big).unwrap()),
+        ("unreadable", &|| fs::create_dir(&feed).unwrap()),
+    ];
+    for (what, make) in bad {
+        let _ = fs::remove_file(&feed);
+        let _ = fs::remove_dir(&feed);
+        make();
+        let mut f = Folder::open_unsynced(tmp.path()).unwrap();
+        assert!(f.feed().is_none() && f.feed_problem().is_some(), "{what}");
+        f.set_head(Hash([7; 32])).unwrap();
+        drop(f);
+        let mut f = Folder::open_unsynced(tmp.path()).unwrap();
+        assert!(matches!(f.enable_feed(), Err(Error::Refused(_))), "{what}");
+        let clock: crate::folder::feed::Clock = std::sync::Arc::new(|| 0);
+        let limits = crate::folder::feed::Limits {
+            pins: 1,
+            pins_per_peer: 1,
+            generations: 1,
+            pending: 1,
+            pin_bytes: 1,
+            segment_bytes: 1,
+            closure_ids: 1,
+            commit_effects: 1,
+            commit_parts: 1,
+            part_effects: 1,
+            part_bytes: 16 << 10,
+            object_bytes: 1,
+            read_bytes: 1,
+            scratch_bytes: 1,
+            ttl_ms: 1,
+            subscribers: 1,
+            subscribers_per_peer: 1,
+            notices: 1,
+        };
+        let r = crate::folder::feed::Feed::new(&f, "p", "v", limits, clock);
+        assert!(matches!(r, Err(Error::Refused(_))), "{what}");
+    }
+    // The evidence is kept until reset; enabling then starts a new epoch.
     let aside = Folder::reset_feed(tmp.path()).unwrap().unwrap();
-    assert_eq!(fs::read_to_string(aside).unwrap(), "kide-feed nonsense\n");
-    let f = Folder::open_unsynced(tmp.path()).unwrap();
+    assert!(aside.is_dir());
+    let mut f = Folder::open_unsynced(tmp.path()).unwrap();
+    assert!(
+        f.feed().is_none() && f.feed_problem().is_none(),
+        "reset disables it"
+    );
+    f.enable_feed().unwrap();
     assert_ne!(f.feed().unwrap().state().epoch, epoch);
     assert!(matches!(
         Folder::reset_feed(tmp.path()),
         Err(Error::Unavailable(_))
     ));
+}
+
+#[test]
+fn the_feed_keeps_a_bounded_number_of_records() {
+    use super::feed::log::MAX_RECORDS;
+    let tmp = TempDir::new("folder");
+    let mut f = with_feed(&tmp);
+    for i in 0..3 * MAX_RECORDS as u8 {
+        f.set_head(Hash([i + 1; 32])).unwrap();
+    }
+    let log = f.feed().unwrap().log().clone();
+    assert!(log.roots.len() <= MAX_RECORDS);
+    assert_eq!(log.last().unwrap().0, 3 * MAX_RECORDS as u64);
+    drop(f);
+    let f = Folder::open_unsynced(tmp.path()).unwrap();
+    assert_eq!(f.feed().unwrap().log().clone(), log);
+}
+
+/// What the feed costs a publication, synced, and how its file grows.
+/// Prints its figures; `KIDE_FULL=1` only.
+#[test]
+fn the_feed_cost_is_measured() {
+    if std::env::var_os("KIDE_FULL").is_none() {
+        return;
+    }
+    let n = 300u32;
+    for enabled in [false, true] {
+        let tmp = TempDir::new("folder-cost");
+        Folder::init(tmp.path()).unwrap();
+        let mut f = Folder::open(tmp.path()).unwrap();
+        if enabled {
+            f.enable_feed().unwrap();
+        }
+        let start = std::time::Instant::now();
+        for i in 0..n {
+            let mut b = [0; 32];
+            b[..4].copy_from_slice(&i.to_le_bytes());
+            f.set_head(Hash(b)).unwrap();
+        }
+        let per = start.elapsed() / n;
+        let bytes = fs::metadata(tmp.path().join(".kide/feed")).map_or(0, |m| m.len());
+        let open = std::time::Instant::now();
+        drop(f);
+        drop(Folder::open(tmp.path()).unwrap());
+        eprintln!(
+            "feed {enabled}: {per:?} per publication, feed file {bytes} bytes after {n}, reopening {:?}",
+            open.elapsed()
+        );
+    }
 }

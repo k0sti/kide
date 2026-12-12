@@ -202,7 +202,12 @@ impl Feed {
         clock: Clock,
     ) -> Result<Feed> {
         let Some(shared) = folder.feed().cloned() else {
-            return invalid("a read-only folder has no feed");
+            return match folder.feed_problem() {
+                Some(why) => Err(Error::Refused(format!(
+                    "the change feed is not in use: {why}"
+                ))),
+                None => invalid("the folder has no change feed: enable it on a writable folder"),
+            };
         };
         limits.check()?;
         check_name(source)?;

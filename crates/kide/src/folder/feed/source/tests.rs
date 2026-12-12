@@ -54,7 +54,8 @@ impl Fx {
     fn new() -> Fx {
         let tmp = TempDir::new("feed-source");
         Folder::init(tmp.path()).unwrap();
-        let folder = Folder::open_unsynced(tmp.path()).unwrap();
+        let mut folder = Folder::open_unsynced(tmp.path()).unwrap();
+        folder.enable_feed().unwrap();
         let ws = PlainFolder::new(tmp.path());
         let now = Arc::new(AtomicU64::new(1_000_000));
         Fx {
@@ -539,6 +540,7 @@ fn cursors_of_another_scope_epoch_or_history_are_refused() {
     drop(fx.folder);
     Folder::reset_feed(fx.tmp.path()).unwrap();
     fx.folder = Folder::open_unsynced(fx.tmp.path()).unwrap();
+    fx.folder.enable_feed().unwrap();
     let feed = fx.feed(limits());
     assert!(matches!(
         feed.changes("f", &old).unwrap_err(),

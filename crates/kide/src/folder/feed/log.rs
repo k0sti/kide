@@ -2,8 +2,9 @@
 //! header line `kide-feed <epoch hex> <first number>`, then one line per
 //! publication: its sequence number, its root and a check of both under
 //! the epoch. A torn last line is ignored and cut off before the next
-//! append. A missing feed starts a new epoch; a malformed one is
-//! `Refused` until it is reset (`reset`), which keeps it as evidence.
+//! append. Opening a missing feed starts a new epoch; a malformed one is
+//! `Refused` until it is reset (`reset`), which keeps it as evidence. The
+//! file is read within `MAX_BYTES`, and holds at most `MAX_RECORDS`.
 
 use super::fault;
 use crate::error::{Error, Result};
@@ -16,6 +17,11 @@ use std::path::{Path, PathBuf};
 const MAGIC: &str = "kide-feed";
 /// Longer than any line: 20 digits, 64 and 8 hex digits, spaces, newline.
 const TAIL: u64 = 128;
+/// Records kept: past this, the older half is dropped.
+pub(crate) const MAX_RECORDS: usize = if cfg!(test) { 64 } else { 1 << 16 };
+/// A feed larger than this is malformed: `MAX_RECORDS` lines and a header
+/// are far smaller.
+const MAX_BYTES: u64 = 8 << 20;
 
 /// An epoch: random, so two histories of one folder never share one.
 pub type Epoch = [u8; 16];
@@ -40,7 +46,7 @@ impl Log {
     /// there is no file. `Refused` if it is malformed, empty included: see
     /// `reset`.
     pub(crate) fn open(path: &Path, fsync: bool) -> Result<Log> {
-        let bytes = match fs::read(path) {
+        let bytes = match read_within(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             r => Some(r?),
         };
@@ -112,7 +118,27 @@ impl Log {
             return Err(e);
         }
         self.roots.push(root);
+        if self.roots.len() > MAX_RECORDS {
+            self.trim();
+        }
         Ok(seq)
+    }
+
+    /// Drops the older half of the records, rewriting the file whole. The
+    /// record just appended is durable either way; a failed rewrite only
+    /// fences the log.
+    fn trim(&mut self) {
+        let mut next = self.clone();
+        let dropped = next.roots.len() - MAX_RECORDS / 2;
+        next.roots.drain(..dropped);
+        next.first += dropped as u64;
+        match next.write(&next.text()) {
+            Ok(()) => *self = next,
+            Err(e) => {
+                crate::log!("feed {}: trimming failed: {e}", self.path.display());
+                self.fenced = true;
+            }
+        }
     }
 
     /// Drops the oldest records up to the first of the longest run at the
@@ -207,7 +233,17 @@ enum Parsed {
     Malformed(String),
 }
 
-/// The whole lines of a feed. A torn last line is no part of it.
+/// The bytes of the file at `path`, or more than `MAX_BYTES` of them, never
+/// all of a larger one.
+fn read_within(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Makes the directory entry of `path` durable.
 fn sync_parent(path: &Path) -> Result<()> {
     match path.parent() {
@@ -220,6 +256,9 @@ fn sync_parent(path: &Path) -> Result<()> {
 fn parse(bytes: &[u8]) -> Parsed {
     if bytes.is_empty() {
         return Parsed::Malformed("empty".into());
+    }
+    if bytes.len() as u64 > MAX_BYTES {
+        return Parsed::Malformed(format!("larger than {MAX_BYTES} bytes"));
     }
     let whole = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
     let bad = |why: &str| Parsed::Malformed(why.into());
