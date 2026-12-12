@@ -7,7 +7,7 @@
 
 use super::fault;
 use crate::error::{Error, Result};
-use crate::file::{read_or_empty, sync_dir, write_atomic};
+use crate::file::{sync_dir, write_atomic};
 use crate::hash::{Hash, from_hex, h, to_hex};
 use crate::time::now_secs;
 use std::fs::{self, File};
@@ -35,10 +35,25 @@ pub(crate) struct Log {
 }
 
 impl Log {
-    /// Reads the feed at `path`, or starts a new epoch with no records if
-    /// there is none. `Refused` if it is malformed: see `reset`.
+    /// Reads the feed at `path`, made durable with its directory entry
+    /// before it is believed, or starts a new epoch with no records if
+    /// there is no file. `Refused` if it is malformed, empty included: see
+    /// `reset`.
     pub(crate) fn open(path: &Path, fsync: bool) -> Result<Log> {
-        let (epoch, first, roots) = match parse(&read_or_empty(path)?) {
+        let bytes = match fs::read(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            r => Some(r?),
+        };
+        if bytes.is_some() {
+            // A complete line of a failed append may not be durable yet.
+            fault::at("feed-open-sync")?;
+            if fsync {
+                File::open(path)?.sync_all()?;
+                sync_parent(path)?;
+            }
+        }
+        let parsed = bytes.as_deref().map_or(Parsed::Missing, parse);
+        let (epoch, first, roots) = match parsed {
             Parsed::Feed(epoch, first, roots) => (epoch, first, roots),
             Parsed::Malformed(why) => {
                 return Err(Error::Refused(format!(
@@ -123,13 +138,10 @@ impl Log {
         Ok(dropped)
     }
 
-    /// Whatever a failed write left is read and made durable before it is
-    /// believed; until then the fence stays.
+    /// Whatever a failed write left is read again, made durable, and only
+    /// then believed; until that succeeds the fence stays.
     fn unfence(&mut self) -> Result<()> {
-        let read = Log::open(&self.path, self.fsync)?;
-        fault::at("feed-resync")?;
-        File::open(&self.path)?.sync_all()?;
-        *self = read;
+        *self = Log::open(&self.path, self.fsync)?;
         Ok(())
     }
 
@@ -147,9 +159,9 @@ impl Log {
         fault::at("feed-write")?;
         write_atomic(&self.path, text.as_bytes(), self.fsync)?;
         fault::at("feed-write-dir")?;
-        match (self.fsync, self.path.parent()) {
-            (true, Some(dir)) => sync_dir(dir),
-            _ => Ok(()),
+        match self.fsync {
+            true => sync_parent(&self.path),
+            false => Ok(()),
         }
     }
 }
@@ -172,9 +184,7 @@ pub(crate) fn reset(path: &Path) -> Result<Option<PathBuf>> {
         n += 1;
     };
     fs::rename(path, &aside)?;
-    if let Some(dir) = path.parent() {
-        sync_dir(dir)?;
-    }
+    sync_parent(path)?;
     crate::log!(
         "feed {}: reset, kept as {}",
         path.display(),
@@ -198,9 +208,18 @@ enum Parsed {
 }
 
 /// The whole lines of a feed. A torn last line is no part of it.
+/// Makes the directory entry of `path` durable.
+fn sync_parent(path: &Path) -> Result<()> {
+    match path.parent() {
+        Some(dir) => sync_dir(dir),
+        None => Ok(()),
+    }
+}
+
+/// The whole lines of an existing feed; an empty one is malformed.
 fn parse(bytes: &[u8]) -> Parsed {
     if bytes.is_empty() {
-        return Parsed::Missing;
+        return Parsed::Malformed("empty".into());
     }
     let whole = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
     let bad = |why: &str| Parsed::Malformed(why.into());

@@ -71,6 +71,7 @@ fn a_malformed_feed_is_refused_until_reset_keeps_it_as_evidence() {
         format!("{}\n{}\n{other_root}\n", lines[0], lines[1]),
         text.replace(MAGIC, "kide-feeds"),
         text[..10].to_string(),
+        String::new(),
     ] {
         fs::write(feed(&tmp), &bad).unwrap();
         let r = Log::open(&feed(&tmp), false);
@@ -85,11 +86,11 @@ fn a_malformed_feed_is_refused_until_reset_keeps_it_as_evidence() {
     }
     evidence.sort();
     evidence.dedup();
-    assert_eq!(evidence.len(), 5, "no evidence overwritten in one second");
+    assert_eq!(evidence.len(), 6, "no evidence overwritten in one second");
     fs::remove_file(feed(&tmp)).unwrap();
     assert_eq!(reset(&feed(&tmp)).unwrap(), None);
     assert_ne!(Log::open(&feed(&tmp), false).unwrap().epoch, log.epoch);
-    assert_eq!(others(&tmp).len(), 5, "a missing feed is no evidence");
+    assert_eq!(others(&tmp).len(), 6, "a missing feed is no evidence");
 }
 
 #[test]
@@ -117,7 +118,7 @@ fn a_failed_append_fences_until_the_file_is_read_again() {
     assert!(log.record(root(2)).is_err());
     assert_eq!(log.last(), Some((0, root(1))), "not acknowledged");
     // Reading it again is fine, making it durable fails twice more.
-    fault::arm("feed-resync", 2);
+    fault::arm("feed-open-sync", 2);
     for _ in 0..2 {
         assert!(log.record(root(2)).is_err());
         assert_eq!(log.last(), Some((0, root(1))), "still not believed");
@@ -170,4 +171,31 @@ fn retaining_drops_the_oldest_records_only() {
     log.retain(&|_| false).unwrap();
     let mut again = Log::open(&feed(&tmp), false).unwrap();
     assert_eq!(again.record(root(8)).unwrap(), 7, "nor after reopening");
+}
+
+#[test]
+fn with_fsync_a_feed_is_believed_only_once_it_is_durable() {
+    let tmp = TempDir::new("feed");
+    let mut log = Log::open(&feed(&tmp), true).unwrap();
+    log.record(root(1)).unwrap();
+    // Reopening: the file and its directory entry are synced first.
+    fault::arm("feed-open-sync", 1);
+    assert!(Log::open(&feed(&tmp), true).is_err());
+    assert_eq!(Log::open(&feed(&tmp), true).unwrap(), log);
+    // An append whose sync fails stays fenced through repeated failures.
+    fault::arm("feed-append", 1);
+    assert!(log.record(root(2)).is_err());
+    fault::arm("feed-open-sync", 3);
+    for _ in 0..3 {
+        assert!(log.record(root(3)).is_err());
+        assert_eq!(log.last(), Some((0, root(1))));
+    }
+    assert_eq!(log.record(root(3)).unwrap(), 2, "root 2 was read back");
+    // A rewrite whose directory sync fails changes nothing in memory.
+    fault::arm("feed-write-dir", 1);
+    assert!(log.retain(&|r| *r != root(1)).is_err());
+    assert_eq!(log.first, 0);
+    assert_eq!(log.record(root(4)).unwrap(), 3);
+    assert_eq!(log.first, 1, "the renamed file is read back");
+    assert_eq!(Log::open(&feed(&tmp), true).unwrap(), log);
 }
