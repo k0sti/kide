@@ -14,8 +14,9 @@ use crate::walk::{Child, Data, Kind, children, join};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-/// The most objects one push reads, on both sides together: past it, or
-/// past `WORK_BYTES`, the push ends and the client fetches the rest (§4.3).
+/// The most objects one push reads, on both sides together, and the most
+/// bytes: an object that would take them past it is not read. Then the
+/// push ends and the client fetches the rest (§4.3).
 pub(super) const WORK_READS: u64 = if cfg!(test) { 2048 } else { 1 << 16 };
 const WORK_BYTES: u64 = 4 * MAX_PUSH;
 
@@ -41,9 +42,13 @@ pub(super) struct Push {
     seen: HashSet<Item>,
     sent: HashSet<Hash>,
     bytes: u64,
-    /// Objects and bytes read so far, on both sides.
+    /// Objects and bytes read so far, on both sides, their limits, and
+    /// whether a read was refused for its size.
     reads: u64,
     read_bytes: u64,
+    max_reads: u64,
+    max_bytes: u64,
+    over: bool,
     /// The levels of roots, read once.
     levels: HashMap<Hash, Option<u8>>,
 }
@@ -74,6 +79,9 @@ impl Push {
             bytes: 0,
             reads: 0,
             read_bytes: 0,
+            max_reads: WORK_READS,
+            max_bytes: WORK_BYTES,
+            over: false,
             levels: HashMap::new(),
         }
     }
@@ -239,19 +247,27 @@ impl Push {
     }
 
     /// Reads `id` within the budget: `None` once it is spent, or if the
-    /// object cannot be read.
+    /// object cannot be read. Its size is asked first, so an object that
+    /// would take the bytes read past the limit is never read: the budget
+    /// is spent instead. The bytes are charged at the size the store gave,
+    /// and an object whose bytes differ from it is not used.
     fn read(&mut self, store: &dyn ObjectStore, id: &Hash) -> Option<Vec<u8>> {
         if self.spent() {
             return None;
         }
         self.reads += 1;
+        let size = store.size(id).ok()?;
+        if size > self.max_bytes - self.read_bytes {
+            self.over = true;
+            return None;
+        }
+        self.read_bytes += size;
         let bytes = store.get(id).ok()?;
-        self.read_bytes += bytes.len() as u64;
-        Some(bytes)
+        (bytes.len() as u64 == size).then_some(bytes)
     }
 
     fn spent(&self) -> bool {
-        self.reads >= WORK_READS || self.read_bytes > WORK_BYTES
+        self.over || self.reads >= self.max_reads
     }
 
     /// The data and level of a node, or of a chunk as level 0; `None` for
@@ -327,7 +343,7 @@ mod tests {
         assert!(p.next(&store, None).is_none(), "over");
     }
 
-    /// A store that counts its reads.
+    /// A store that counts its reads; asking a size is not one.
     struct Counting(MemStore, std::sync::atomic::AtomicU64);
 
     impl ObjectStore for Counting {
@@ -343,6 +359,9 @@ mod tests {
         fn get(&self, id: &Hash) -> crate::error::Result<Vec<u8>> {
             self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.0.get(id)
+        }
+        fn size(&self, id: &Hash) -> crate::error::Result<u64> {
+            self.0.size(id)
         }
         fn put(&self, bytes: &[u8]) -> crate::error::Result<Hash> {
             self.0.put(bytes)
@@ -435,6 +454,55 @@ mod tests {
         let wanted = closure(&store, want);
         assert!(pushed.iter().all(|id| wanted.contains(id)));
         assert!(p.next(&store, None).is_none(), "over");
+    }
+
+    /// A chain of objects, each padded to `pad` links, the first linking to
+    /// the second and so on: ids from the top, and each one's size.
+    fn padded(store: &Counting, n: u8, pad: usize) -> Vec<(Hash, u64)> {
+        let mut below = Hash([0; 32]);
+        let mut out = Vec::new();
+        for i in 0..n {
+            let mut links = vec![(Want::Object, below)];
+            links.extend((0..pad).map(|j| {
+                let mut h = [3; 32];
+                (h[0], h[1]) = (i, (j % 251) as u8);
+                (Want::Object, Hash(h))
+            }));
+            let bytes = Plain::object(&links);
+            below = store.put(&bytes).unwrap();
+            out.push((below, bytes.len() as u64));
+        }
+        out.reverse();
+        out
+    }
+
+    #[test]
+    fn the_byte_budget_is_never_crossed() {
+        let store = Counting(MemStore::new(), Default::default());
+        let chain = padded(&store, 4, 40);
+        let sizes: Vec<u64> = chain.iter().map(|c| c.1).collect();
+        // Exactly the first two objects fit: both are read, the third is not.
+        let mut p = Push::new(Arc::new(Plain), None, chain[0].0, vec![], vec![]);
+        p.max_bytes = sizes[0] + sizes[1];
+        let pushed: Vec<Hash> = std::iter::from_fn(|| p.next(&store, None))
+            .map(|o| o.0)
+            .collect();
+        assert_eq!(pushed, [chain[0].0, chain[1].0]);
+        assert_eq!(p.read_bytes, p.max_bytes, "up to the limit, not past it");
+        assert_eq!(store.1.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // An object larger than the whole budget is never read.
+        let store = Counting(MemStore::new(), Default::default());
+        let big = padded(&store, 1, 4000);
+        let mut p = Push::new(Arc::new(Plain), None, big[0].0, vec![], vec![]);
+        p.max_bytes = big[0].1 - 1;
+        assert!(p.next(&store, None).is_none());
+        assert_eq!(
+            (
+                p.read_bytes,
+                store.1.load(std::sync::atomic::Ordering::SeqCst)
+            ),
+            (0, 0)
+        );
     }
 
     /// `data` as content below a profile object: its ids, the object first.

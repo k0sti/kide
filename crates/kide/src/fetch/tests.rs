@@ -841,3 +841,69 @@ fn a_pushed_object_under_another_id_is_corrupt() {
     let r = w.pushed(vec![(root, b"not the root".to_vec())]);
     assert!(matches!(r, Err(Error::Corrupt(x)) if x == root), "{r:?}");
 }
+
+/// A push whose work budget runs out leaves objects out; the walk fetches
+/// them, so the client ends with the whole closure all the same.
+#[test]
+fn a_push_cut_short_by_its_budget_is_completed_by_the_walk() {
+    let server = Arc::new(MemStore::new());
+    let t = Target::new();
+    // What both hold: 4,096 have roots above 500 leaves with content.
+    let both = |bytes: &[u8]| {
+        let id = server.put(bytes).unwrap();
+        t.store.put_known(&id, bytes).unwrap();
+        id
+    };
+    let mut leaves = Vec::new();
+    for i in 0..500u32 {
+        let mut chunks = Vec::new();
+        let c = write_content(&i.to_le_bytes(), &mut |id, b| {
+            chunks.push((*id, b.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        for (_, b) in &chunks {
+            both(b);
+        }
+        leaves.push(both(&Plain::object(&[(Want::Content, c.id)])));
+    }
+    let wide: Vec<_> = leaves.iter().map(|l| (Want::Object, *l)).collect();
+    let wide = both(&Plain::object(&wide));
+    // Each distinct: the two leaves it names are a different pair.
+    let haves: Vec<Hash> = (0..MAX_GET)
+        .map(|i| {
+            let (a, b) = (leaves[i % 500], leaves[i / 500 + 100]);
+            both(&Plain::object(&[
+                (Want::Object, wide),
+                (Want::Object, a),
+                (Want::Object, b),
+            ]))
+        })
+        .collect();
+    // What only the server holds: a chain of 30 above a held leaf.
+    let mut only = Vec::new();
+    let mut below = leaves[1];
+    for i in 0..30u8 {
+        below = server
+            .put(&Plain::object(&[
+                (Want::Object, below),
+                (Want::Object, leaves[i as usize]),
+            ]))
+            .unwrap();
+        only.push(below);
+    }
+    let want = below;
+    let t2 = InProcess::default();
+    let mut served = Served::new(server.clone(), move || want);
+    served.profile = Some(Arc::new(Plain));
+    t2.register("m", served);
+    let mut s = t2.connect("m").unwrap();
+    s.hello(&Hash::ZERO).unwrap();
+    let r = fetch(&mut *s, &t.store, &t.staging, &Plain, &want, &haves).unwrap();
+    assert!(r.pushed < only.len(), "the budget cut the push: {r:?}");
+    assert!(r.requested > 0, "the walk asked for the rest: {r:?}");
+    for id in &only {
+        assert!(t.store.has(id).unwrap(), "{id}");
+    }
+    assert!(t.staging.ids().unwrap().is_empty());
+}
