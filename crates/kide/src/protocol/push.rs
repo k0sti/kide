@@ -14,6 +14,11 @@ use crate::walk::{Child, Data, Kind, children, join};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+/// The most objects one push reads, on both sides together: past it, or
+/// past `WORK_BYTES`, the push ends and the client fetches the rest (§4.3).
+pub(super) const WORK_READS: u64 = if cfg!(test) { 2048 } else { 1 << 16 };
+const WORK_BYTES: u64 = 4 * MAX_PUSH;
+
 /// An object to walk: its id, its kind and its path.
 type Item = (Hash, Kind, String);
 
@@ -36,6 +41,11 @@ pub(super) struct Push {
     seen: HashSet<Item>,
     sent: HashSet<Hash>,
     bytes: u64,
+    /// Objects and bytes read so far, on both sides.
+    reads: u64,
+    read_bytes: u64,
+    /// The levels of roots, read once.
+    levels: HashMap<Hash, Option<u8>>,
 }
 
 impl Push {
@@ -62,6 +72,9 @@ impl Push {
             seen: HashSet::from([item(want)]),
             sent: HashSet::new(),
             bytes: 0,
+            reads: 0,
+            read_bytes: 0,
+            levels: HashMap::new(),
         }
     }
 
@@ -73,6 +86,11 @@ impl Push {
         mut grants: Option<&mut Grants>,
     ) -> Option<(Hash, Vec<u8>)> {
         loop {
+            if self.spent() {
+                self.todo.clear();
+                self.next.clear();
+                return None;
+            }
             let Some((id, kind, path)) = self.todo.pop_front() else {
                 if self.next.is_empty() {
                     return None;
@@ -94,7 +112,7 @@ impl Push {
                     continue;
                 }
             }
-            let Ok(bytes) = store.get(&id) else {
+            let Some(bytes) = self.read(store, &id) else {
                 continue;
             };
             let Ok(below) = children(&*self.profile, &id, kind, &bytes) else {
@@ -131,6 +149,9 @@ impl Push {
     fn advance(&mut self, store: &dyn ObjectStore) {
         self.align(store);
         for (id, kind, path) in std::mem::take(&mut self.have) {
+            if self.spent() {
+                break;
+            }
             if !self.had.insert(id) {
                 continue;
             }
@@ -138,10 +159,10 @@ impl Push {
                 self.mark_walked(store, (id, kind, path));
                 continue;
             }
-            if self.wanted.contains(&id) {
-                continue;
+            if self.wanted.contains(&id) || kind.is_leaf() {
+                continue; // a leaf links to nothing: marking it is enough
             }
-            let Ok(bytes) = store.get(&id) else {
+            let Some(bytes) = self.read(store, &id) else {
                 continue;
             };
             if let Ok(below) = children(&*self.profile, &id, kind, &bytes) {
@@ -159,16 +180,17 @@ impl Push {
     /// `want` would otherwise meet each shared node a layer late.
     fn align(&mut self, store: &dyn ObjectStore) {
         let mut top: HashMap<Data, u8> = HashMap::new();
-        for item in &self.next {
-            if let Some((data, level)) = level(store, item) {
+        for item in self.next.clone() {
+            if let Some((data, level)) = self.level(store, &item) {
                 let t = top.entry(data).or_insert(level);
                 *t = (*t).max(level);
             }
         }
-        loop {
+        while !self.spent() {
             let mut deeper = false;
             for item in std::mem::take(&mut self.have) {
-                let above = level(store, &item)
+                let above = self
+                    .level(store, &item)
                     .is_some_and(|(data, l)| top.get(&data).is_some_and(|t| l > *t));
                 if !above {
                     self.have.push(item);
@@ -178,7 +200,7 @@ impl Push {
                 if !self.had.insert(id) {
                     continue;
                 }
-                let Ok(bytes) = store.get(&id) else {
+                let Some(bytes) = self.read(store, &id) else {
                     continue;
                 };
                 if let Ok(below) = children(&*self.profile, &id, kind, &bytes) {
@@ -199,7 +221,10 @@ impl Push {
     fn mark_walked(&mut self, store: &dyn ObjectStore, item: Item) {
         let mut stack = vec![item];
         while let Some((id, kind, path)) = stack.pop() {
-            let Ok(bytes) = store.get(&id) else {
+            if kind.is_leaf() {
+                continue;
+            }
+            let Some(bytes) = self.read(store, &id) else {
                 continue;
             };
             let Ok(below) = children(&*self.profile, &id, kind, &bytes) else {
@@ -210,6 +235,47 @@ impl Push {
                     stack.push(c);
                 }
             }
+        }
+    }
+
+    /// Reads `id` within the budget: `None` once it is spent, or if the
+    /// object cannot be read.
+    fn read(&mut self, store: &dyn ObjectStore, id: &Hash) -> Option<Vec<u8>> {
+        if self.spent() {
+            return None;
+        }
+        self.reads += 1;
+        let bytes = store.get(id).ok()?;
+        self.read_bytes += bytes.len() as u64;
+        Some(bytes)
+    }
+
+    fn spent(&self) -> bool {
+        self.reads >= WORK_READS || self.read_bytes > WORK_BYTES
+    }
+
+    /// The data and level of a node, or of a chunk as level 0; `None` for
+    /// other objects. A root's level is read from it.
+    fn level(&mut self, store: &dyn ObjectStore, (id, kind, _): &Item) -> Option<(Data, u8)> {
+        match *kind {
+            Kind::Node {
+                data,
+                expect: Some((l, _)),
+            } => Some((data, l)),
+            Kind::Node { data, expect: None } => {
+                let level = match self.levels.get(id) {
+                    Some(l) => *l,
+                    None => {
+                        let l = self.read(store, id).and_then(|b| Node::decode(&b).ok());
+                        let l = l.map(|n| n.level);
+                        self.levels.insert(*id, l);
+                        l
+                    }
+                };
+                Some((data, level?))
+            }
+            Kind::Chunk { data, .. } => Some((data, 0)),
+            _ => None,
         }
     }
 
@@ -229,23 +295,6 @@ impl Push {
                 Some((c.id, c.kind, path))
             })
             .collect()
-    }
-}
-
-/// The data and level of a node, or of a chunk as level 0; `None` for
-/// other objects. A root's level is read from it.
-fn level(store: &dyn ObjectStore, (id, kind, _): &Item) -> Option<(Data, u8)> {
-    match *kind {
-        Kind::Node {
-            data,
-            expect: Some((l, _)),
-        } => Some((data, l)),
-        Kind::Node { data, expect: None } => {
-            let bytes = store.get(id).ok()?;
-            Some((data, Node::decode(&bytes).ok()?.level))
-        }
-        Kind::Chunk { data, .. } => Some((data, 0)),
-        _ => None,
     }
 }
 
@@ -275,6 +324,116 @@ mod tests {
         assert!(bytes <= MAX_PUSH, "{bytes}");
         assert_eq!(pushed.len(), 1 + 15, "the root and 15 of the 17");
         assert_eq!(pushed[0].0, root, "breadth first");
+        assert!(p.next(&store, None).is_none(), "over");
+    }
+
+    /// A store that counts its reads.
+    struct Counting(MemStore, std::sync::atomic::AtomicU64);
+
+    impl ObjectStore for Counting {
+        fn read_view_within(
+            &self,
+            max: u64,
+        ) -> crate::error::Result<Option<(Arc<dyn ObjectStore>, u64)>> {
+            self.0.read_view_within(max)
+        }
+        fn has(&self, id: &Hash) -> crate::error::Result<bool> {
+            self.0.has(id)
+        }
+        fn get(&self, id: &Hash) -> crate::error::Result<Vec<u8>> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.0.get(id)
+        }
+        fn put(&self, bytes: &[u8]) -> crate::error::Result<Hash> {
+            self.0.put(bytes)
+        }
+        fn put_known(&self, id: &Hash, bytes: &[u8]) -> crate::error::Result<()> {
+            self.0.put_known(id, bytes)
+        }
+        fn remove(&self, id: &Hash) -> crate::error::Result<()> {
+            self.0.remove(id)
+        }
+        fn ids(&self) -> crate::error::Result<Vec<Hash>> {
+            self.0.ids()
+        }
+    }
+
+    /// The closure of `root` in `store`, as far as it is stored.
+    fn closure(store: &dyn ObjectStore, root: Hash) -> HashSet<Hash> {
+        let mut seen = HashSet::from([root]);
+        let mut todo = vec![root];
+        while let Some(id) = todo.pop() {
+            let Ok(bytes) = store.get(&id) else { continue };
+            for c in children(&Plain, &id, Kind::Object, &bytes).unwrap() {
+                if seen.insert(c.id) {
+                    todo.push(c.id);
+                }
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn a_broad_or_tangled_have_costs_a_bounded_walk() {
+        let store = Counting(MemStore::new(), Default::default());
+        let put = |links: &[(Want, Hash)]| store.put(&Plain::object(links)).unwrap();
+        // Wide: one object linking to 3,000 leaves.
+        let leaves: Vec<Hash> = (0..3000u32)
+            .map(|i| {
+                let mut h = [9; 32];
+                h[..4].copy_from_slice(&i.to_le_bytes());
+                put(&[(Want::Object, Hash(h))])
+            })
+            .collect();
+        let wide = put(&leaves
+            .iter()
+            .map(|l| (Want::Object, *l))
+            .collect::<Vec<_>>());
+        // Tangled: 12 layers of 16, each object linking to every one below.
+        let mut layer: Vec<Hash> = leaves[..16].to_vec();
+        for depth in 0..12u8 {
+            let below: Vec<_> = layer.iter().map(|l| (Want::Object, *l)).collect();
+            layer = (0..16u8)
+                .map(|i| {
+                    let mut links = below.clone();
+                    links.push((
+                        Want::Object,
+                        Hash([
+                            depth, i, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+                            7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+                        ]),
+                    ));
+                    put(&links)
+                })
+                .collect();
+        }
+        // As many have roots as a Fetch names, each above both.
+        let haves: Vec<Hash> = (0..crate::iface::MAX_GET as u32)
+            .map(|i| {
+                let mut h = [8; 32];
+                h[..4].copy_from_slice(&i.to_le_bytes());
+                put(&[
+                    (Want::Object, wide),
+                    (Want::Object, layer[0]),
+                    (Want::Object, Hash(h)),
+                ])
+            })
+            .collect();
+        let new = put(&[(Want::Object, Hash([5; 32]))]);
+        let want = put(&[
+            (Want::Object, leaves[1]),
+            (Want::Object, layer[1]),
+            (Want::Object, new),
+        ]);
+        let mut p = Push::new(Arc::new(Plain), None, want, haves, vec![]);
+        let pushed: Vec<Hash> = std::iter::from_fn(|| p.next(&store, None))
+            .map(|o| o.0)
+            .collect();
+        let reads = store.1.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(reads <= WORK_READS, "{reads} reads");
+        // Whatever it pushed is the want's; the rest the client fetches.
+        let wanted = closure(&store, want);
+        assert!(pushed.iter().all(|id| wanted.contains(id)));
         assert!(p.next(&store, None).is_none(), "over");
     }
 
