@@ -894,3 +894,60 @@ fn working_bytes_are_reserved_before_they_are_held() {
     fx.write("b", b"2");
     assert!(matches!(feed.snapshot("f"), Err(FeedError::TooLarge(_))));
 }
+
+#[test]
+fn a_feed_behind_head_never_says_up_to_date() {
+    let mut fx = Fx::new();
+    fx.write("a.md", b"a\n");
+    let feed = fx.feed(limits());
+    let first = feed.snapshot("f").unwrap();
+    let mut replica = Replica::default();
+    let mut cursor = replica.take(&feed, first);
+    let unavailable =
+        |r: FeedResult<Changes>| matches!(r, Err(FeedError::Failed(Error::Unavailable(_))));
+    // HEAD moves on, and recording it fails: after the first write, and
+    // after the second (before it too for HEAD's directory; an append that
+    // failed to sync is made durable and kept when the log is reopened).
+    for (point, times) in [("head-dir", 3), ("feed-append", 2)] {
+        let sub = feed.subscribe("f").unwrap();
+        fault::arm(point, times);
+        fx.write("a.md", format!("{point}\n").as_bytes());
+        assert!(
+            fx.folder.feed_problem().is_some(),
+            "{point}: the write succeeded"
+        );
+        assert_eq!(sub.wait(Duration::ZERO), Notice::Resync, "{point}");
+        assert!(
+            unavailable(feed.changes("f", &cursor)),
+            "{point}: not UpToDate"
+        );
+        assert!(matches!(
+            feed.snapshot("f"),
+            Err(FeedError::Failed(Error::Unavailable(_)))
+        ));
+        assert!(matches!(
+            feed.subscribe("f"),
+            Err(FeedError::Failed(Error::Unavailable(_)))
+        ));
+        let fresh = fx.feed(limits());
+        assert!(
+            unavailable(fresh.changes("f", &cursor)),
+            "{point}: a new handle too"
+        );
+        fx.write("b.md", point.as_bytes());
+        assert!(
+            unavailable(feed.changes("f", &cursor)),
+            "{point}: still behind"
+        );
+        // The next publication records: the feed catches up to HEAD.
+        fx.write("c.md", point.as_bytes());
+        assert!(fx.folder.feed_problem().is_none(), "{point}");
+        let sub = feed.subscribe("f").unwrap();
+        cursor = replica.follow(&feed, cursor);
+        assert_eq!(cursor.root, fx.folder.head, "{point}: caught up to HEAD");
+        assert_eq!(replica.0, fx.manifest());
+        fx.write("d.md", point.as_bytes());
+        assert!(matches!(sub.wait(Duration::ZERO), Notice::Published(_)));
+        cursor = replica.follow(&feed, cursor);
+    }
+}

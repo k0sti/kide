@@ -34,6 +34,9 @@ pub struct Shared(Arc<Inner>);
 struct Inner {
     log: Mutex<Log>,
     subscribers: Subscribers,
+    /// Why the log may be behind `HEAD`: a publication's settling failed.
+    /// Nothing is served until a record catches up (§5.9).
+    behind: Mutex<Option<String>>,
 }
 
 /// A copy of the feed's position.
@@ -51,6 +54,7 @@ impl Shared {
         Shared(Arc::new(Inner {
             log: Mutex::new(log),
             subscribers: Subscribers::default(),
+            behind: Mutex::new(None),
         }))
     }
 
@@ -71,6 +75,27 @@ impl Shared {
 
     fn subscribers(&self) -> &Subscribers {
         &self.0.subscribers
+    }
+
+    /// Why the log may be behind `HEAD`, if it may.
+    pub(crate) fn behind(&self) -> Option<String> {
+        self.0
+            .behind
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Stops serving: `HEAD` may have moved on without its record. Every
+    /// subscriber is cut off, so it replays and learns of it.
+    pub(super) fn fence(&self, why: String) {
+        *self.0.behind.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
+        self.subscribers().end();
+    }
+
+    /// Serves again: the last record is `HEAD`, durable.
+    pub(super) fn unfence(&self) {
+        *self.0.behind.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Records `root` as published unless it is already the last record,

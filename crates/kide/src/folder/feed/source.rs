@@ -333,10 +333,19 @@ impl Feed {
 
     /// Hints of new records; subscribe before replaying from a cursor.
     pub fn subscribe(&self, peer: &str) -> FeedResult<Subscription> {
+        self.serving()?;
         let l = &self.limits;
         let caps = (l.subscribers, l.subscribers_per_peer);
         let s = self.shared.subscribers().subscribe(peer, l.notices, caps);
         s.ok_or_else(|| FeedError::Busy("subscriptions".into()))
+    }
+
+    /// `Unavailable` while the log may be behind `HEAD` (§5.9).
+    fn serving(&self) -> FeedResult<()> {
+        match self.shared.behind() {
+            Some(why) => Err(Error::Unavailable(format!("the feed is behind HEAD: {why}")).into()),
+            None => Ok(()),
+        }
     }
 
     /// Pins the generation `select` picks under the log, its view captured
@@ -353,6 +362,7 @@ impl Feed {
         super::fault::at("feed-acquire")?;
         drop(self.admit(peer)?);
         let log = self.shared.log();
+        self.serving()?;
         let Some((seq, prior, resulting)) = select(&log)? else {
             return Ok(None);
         };

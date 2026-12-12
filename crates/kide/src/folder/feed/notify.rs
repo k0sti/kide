@@ -58,6 +58,11 @@ impl Subscribers {
         Some(Subscription { rx, _alive: alive })
     }
 
+    /// Cuts every subscriber off.
+    pub(super) fn end(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
     /// Hints `seq` to every subscriber; one that is full is cut off.
     pub(super) fn notify(&self, seq: u64) {
         let mut subs = self.0.lock().unwrap_or_else(|e| e.into_inner());

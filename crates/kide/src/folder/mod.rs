@@ -273,8 +273,12 @@ impl Folder {
             Ok(_) => {
                 self.settled = true;
                 self.feed_problem = None;
+                feed.unfence();
             }
-            Err(e) => self.feed_failed(&e),
+            Err(e) => {
+                feed.fence(e.to_string());
+                self.feed_failed(&e);
+            }
         }
     }
 
