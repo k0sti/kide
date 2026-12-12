@@ -21,7 +21,19 @@ pub trait ObjectStore: Send + Sync {
     /// `sync` and `compact` are harmless no-ops. Nested views stay frozen.
     /// Capture may fail with the original storage error. This is not a
     /// transaction across separately opened stores or folder metadata.
-    fn read_view(&self) -> Result<Arc<dyn ObjectStore>>;
+    ///
+    /// The view and the bytes of backing storage it holds (files it keeps
+    /// open, whole, or bytes it copies), if that is at most `max`; else
+    /// `None`, having opened or copied nothing. The figure is computed and
+    /// the view captured atomically, under the store's own lock.
+    fn read_view_within(&self, max: u64) -> Result<Option<(Arc<dyn ObjectStore>, u64)>>;
+    /// `read_view_within` without a bound.
+    fn read_view(&self) -> Result<Arc<dyn ObjectStore>> {
+        match self.read_view_within(u64::MAX)? {
+            Some((view, _)) => Ok(view),
+            None => Err(Error::Invalid("no view within u64::MAX bytes".into())),
+        }
+    }
     /// Whether the object is stored. `Io` if the store cannot be read.
     fn has(&self, id: &Hash) -> Result<bool>;
     /// The object's bytes. `NotFound` if absent; `Corrupt` if the stored bytes

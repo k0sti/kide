@@ -7,7 +7,13 @@ use std::time::Duration;
 
 /// The subscribers of one feed.
 #[derive(Default)]
-pub(super) struct Subscribers(Mutex<Vec<(Weak<()>, SyncSender<u64>)>>);
+pub(super) struct Subscribers(Mutex<Vec<Subscriber>>);
+
+struct Subscriber {
+    peer: String,
+    alive: Weak<()>,
+    tx: SyncSender<u64>,
+}
 
 /// One follower's hints. Subscribe first, then replay from the durable
 /// cursor: a publication after subscribing is never missed.
@@ -29,23 +35,33 @@ pub enum Notice {
 }
 
 impl Subscribers {
-    /// A new subscription holding up to `notices`, unless `max` are open.
-    pub(super) fn subscribe(&self, notices: usize, max: usize) -> Option<Subscription> {
+    /// A new subscription of `peer` holding up to `notices`, unless `max`
+    /// are open, or `per_peer` of `peer`'s.
+    pub(super) fn subscribe(
+        &self,
+        peer: &str,
+        notices: usize,
+        (max, per_peer): (usize, usize),
+    ) -> Option<Subscription> {
         let mut subs = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        subs.retain(|(alive, _)| alive.strong_count() > 0);
-        if subs.len() >= max {
+        subs.retain(|s| s.alive.strong_count() > 0);
+        if subs.len() >= max || subs.iter().filter(|s| s.peer == peer).count() >= per_peer {
             return None;
         }
         let (tx, rx) = sync_channel(notices);
         let alive = Arc::new(());
-        subs.push((Arc::downgrade(&alive), tx));
+        subs.push(Subscriber {
+            peer: peer.into(),
+            alive: Arc::downgrade(&alive),
+            tx,
+        });
         Some(Subscription { rx, _alive: alive })
     }
 
     /// Hints `seq` to every subscriber; one that is full is cut off.
     pub(super) fn notify(&self, seq: u64) {
         let mut subs = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        subs.retain(|(_, tx)| match tx.try_send(seq) {
+        subs.retain(|s| match s.tx.try_send(seq) {
             Ok(()) => true,
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
         });

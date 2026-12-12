@@ -2,18 +2,22 @@
 //! follower that replays them read-only. The owner of the writable folder
 //! records every publication; `Feed` serves them to followers.
 
+mod closure;
 pub mod cursor;
-pub mod effects;
 pub(crate) mod fault;
+mod ledger;
 pub(crate) mod log;
 pub mod notify;
+pub mod page;
+pub mod patch;
 pub mod source;
 
 pub use cursor::Cursor;
-pub use effects::Effect;
 pub use log::Epoch;
 pub use notify::{Notice, Subscription};
-pub use source::{Changes, Clock, Feed, FeedError, FeedResult, Header, Limits, Page, PinId};
+pub use page::{FEED_VERSION, Header, Page, PinId};
+pub use patch::{Patch, WitnessedMove};
+pub use source::{Changes, Clock, Feed, FeedError, FeedResult, GapReason, Limits};
 
 use crate::error::Result;
 use crate::hash::Hash;

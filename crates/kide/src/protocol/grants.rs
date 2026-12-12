@@ -157,11 +157,16 @@ mod tests {
     }
 
     impl ObjectStore for Counting {
-        fn read_view(&self) -> Result<std::sync::Arc<dyn ObjectStore>> {
-            Ok(std::sync::Arc::new(Self(
-                self.0.read_view()?,
-                self.1.clone(),
-            )))
+        fn read_view_within(
+            &self,
+            max: u64,
+        ) -> Result<Option<(std::sync::Arc<dyn ObjectStore>, u64)>> {
+            let view = self.0.read_view_within(max)?;
+            Ok(view.map(|(v, n)| {
+                let v: std::sync::Arc<dyn ObjectStore> =
+                    std::sync::Arc::new(Self(v, self.1.clone()));
+                (v, n)
+            }))
         }
         fn has(&self, id: &Hash) -> Result<bool> {
             self.0.has(id)

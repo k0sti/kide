@@ -436,10 +436,16 @@ fn check_tail(dir: &Path, st: &mut State, point: (u32, u64)) -> Result<(Vec<u8>,
 }
 
 impl ObjectStore for PackStore {
-    fn read_view(&self) -> Result<Arc<dyn ObjectStore>> {
+    fn read_view_within(&self, max: u64) -> Result<Option<(Arc<dyn ObjectStore>, u64)>> {
         let st = self.state();
+        let used: BTreeSet<_> = st.present.values().map(|loc| loc.seg).collect();
+        // The view keeps every used segment file open whole.
+        let held = st.segs.iter().filter(|(n, _)| used.contains(n));
+        let bytes: u64 = held.map(|(_, s)| s.size).sum();
+        if bytes > max {
+            return Ok(None);
+        }
         let present = st.present.clone();
-        let used: BTreeSet<_> = present.values().map(|loc| loc.seg).collect();
         let segs = st
             .segs
             .iter()
@@ -455,7 +461,7 @@ impl ObjectStore for PackStore {
                 )
             })
             .collect();
-        Ok(Arc::new(Self {
+        let view = Arc::new(Self {
             dir: self.dir.clone(),
             max: self.max,
             writable: false,
@@ -465,7 +471,8 @@ impl ObjectStore for PackStore {
                 segs,
                 ..State::default()
             }),
-        }))
+        });
+        Ok(Some((view, bytes)))
     }
     /// Deletes every segment, the index and the synced point.
     fn clear(&self) -> Result<()> {

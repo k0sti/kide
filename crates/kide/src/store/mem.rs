@@ -33,11 +33,17 @@ impl MemStore {
 }
 
 impl ObjectStore for MemStore {
-    fn read_view(&self) -> Result<Arc<dyn ObjectStore>> {
-        Ok(Arc::new(Self {
-            objects: Mutex::new(self.map().clone()),
+    fn read_view_within(&self, max: u64) -> Result<Option<(Arc<dyn ObjectStore>, u64)>> {
+        let map = self.map();
+        let bytes: u64 = map.values().map(|b| b.len() as u64).sum();
+        if bytes > max {
+            return Ok(None);
+        }
+        let view = Arc::new(Self {
+            objects: Mutex::new(map.clone()),
             read_only: true,
-        }))
+        });
+        Ok(Some((view, bytes)))
     }
     fn has(&self, id: &Hash) -> Result<bool> {
         Ok(self.map().contains_key(id))

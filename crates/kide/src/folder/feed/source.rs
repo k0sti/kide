@@ -1,53 +1,63 @@
 //! Serving the feed (§5.9): snapshots and commits as pinned, multipart
-//! pages, objects from the same pinned generation, typed refusals, and
-//! finite quotas. Read-only: nothing here writes the folder.
+//! pages, objects of the pinned closure, typed refusals, and finite quotas.
+//! Read-only: nothing here writes the folder.
 
 use super::Shared;
+use super::closure::{add_record, walk};
 use super::cursor::Cursor;
-use super::effects::{Effect, effects};
+use super::ledger::{Closure, Ledger, View};
 use super::log::{Epoch, Log};
 use super::notify::Subscription;
+use super::page::{Header, Page, PinId, check_name, header_len, move_len, patch_len};
+use super::patch::{Patch, WitnessedMove, commit};
 use crate::error::{Error, Result, invalid};
 use crate::folder::Folder;
 use crate::hash::Hash;
 use crate::iface::ObjectStore;
-use std::collections::{HashMap, HashSet};
-use std::ops::Range;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 /// Milliseconds on the embedding application's clock.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-/// A pin's opaque handle; it names one immutable generation for one peer.
-pub type PinId = [u8; 16];
-
-/// The contract's ceilings on a page.
+/// The contract's ceilings on a page and on a subscriber's notices.
 pub const MAX_PART_EFFECTS: usize = 256;
 pub const MAX_PART_BYTES: usize = 1 << 20;
 pub const MAX_NOTICES: usize = 128;
-/// A page must hold any one effect: two longest paths and the fixed part.
+/// A page must hold its header and any one patch with its move.
 const MIN_PART_BYTES: usize = 16 << 10;
 
-/// Finite bounds on what followers may hold. Every one is required.
+/// Finite bounds on what followers may hold. Every one is required and
+/// none has a default.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// Pins held at once, in all and per peer.
+    /// Pins held at once, in all and per peer; distinct generations they
+    /// hold; acquisitions in progress at once.
     pub pins: usize,
     pub pins_per_peer: usize,
-    /// Distinct captured object generations the pins hold.
-    pub views: usize,
-    /// Effect metadata bytes (`Effect::size`) all pins hold.
-    pub pinned_bytes: usize,
-    /// Effects of one commit or snapshot; more is `TooLarge`.
+    pub generations: usize,
+    pub pending: usize,
+    /// Bytes of the objects and page metadata all pins hold, each object
+    /// once; bytes of backing storage their views hold.
+    pub pin_bytes: u64,
+    pub segment_bytes: u64,
+    /// Objects one pin's closure may hold.
+    pub closure_ids: usize,
+    /// Patches of one commit or snapshot, and its pages.
     pub commit_effects: usize,
-    /// Per page: at most 256 effects and 1 MiB of effect metadata.
+    pub commit_parts: usize,
+    /// Per page: at most 256 patches and moves, and 1 MiB encoded.
     pub part_effects: usize,
     pub part_bytes: usize,
-    /// A pin's lifetime from its acquisition or renewal, and its total.
+    /// The largest object served or walked.
+    pub object_bytes: u64,
+    /// A pin's lifetime from its acquisition; it is never renewed.
     pub ttl_ms: u64,
-    pub lifetime_ms: u64,
-    /// Open subscriptions, and notices each may hold (at most 128).
+    /// Open subscriptions, in all and per peer, and notices each may hold
+    /// (at most 128).
     pub subscribers: usize,
+    pub subscribers_per_peer: usize,
     pub notices: usize,
 }
 
@@ -56,15 +66,24 @@ impl Limits {
         let counts = [
             self.pins,
             self.pins_per_peer,
-            self.views,
-            self.pinned_bytes,
+            self.generations,
+            self.pending,
+            self.closure_ids,
             self.commit_effects,
+            self.commit_parts,
             self.part_effects,
             self.part_bytes,
             self.subscribers,
+            self.subscribers_per_peer,
             self.notices,
         ];
-        if counts.contains(&0) || self.ttl_ms == 0 || self.lifetime_ms < self.ttl_ms {
+        let bytes = [
+            self.pin_bytes,
+            self.segment_bytes,
+            self.object_bytes,
+            self.ttl_ms,
+        ];
+        if counts.contains(&0) || bytes.contains(&0) {
             return invalid("feed limits must be finite and non-zero");
         }
         if self.part_effects > MAX_PART_EFFECTS
@@ -77,6 +96,21 @@ impl Limits {
     }
 }
 
+/// Why records after a cursor cannot be served: bootstrap from a snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GapReason {
+    /// The cursor's record is no longer retained.
+    Retention { oldest_seq: u64, requested_seq: u64 },
+    /// The cursor is past the last record.
+    FutureSeq { latest_seq: u64, requested_seq: u64 },
+    /// The cursor's root is not the one recorded at its number.
+    RootMismatch {
+        seq: u64,
+        expected_root: Hash,
+        actual_root: Hash,
+    },
+}
+
 /// Why the feed did not serve a request. The refusals are typed; a
 /// storage error keeps its own class (§4.4) in `Failed`.
 #[derive(Debug)]
@@ -84,17 +118,19 @@ pub enum FeedError {
     /// The cursor names another source or volume.
     WrongScope,
     /// The cursor's epoch has ended: bootstrap from a new snapshot.
-    EpochChanged,
-    /// Records after the cursor are no longer retained: bootstrap.
-    Gap,
-    /// The cursor's number or root is not this feed's: bootstrap.
-    Mismatch,
+    EpochChanged {
+        expected: Epoch,
+        actual: Epoch,
+    },
+    Gap(GapReason),
     /// The pin expired, was released or belongs to another peer. Nothing
     /// newer is ever served under it.
     Expired,
+    /// The object is not in the pin's closure.
+    NotInPin,
     /// A quota is full: retry later; nothing was pinned.
     Busy(String),
-    /// The commit exceeds `commit_effects`.
+    /// The request exceeds a limit on its own.
     TooLarge(String),
     Failed(Error),
 }
@@ -107,47 +143,19 @@ impl From<Error> for FeedError {
 
 pub type FeedResult<T> = std::result::Result<T, FeedError>;
 
-/// What a page belongs to. `seq` and `resulting` are the commit's; `prior`
-/// is the root before it, `None` for a snapshot. `cursor` is the position
-/// once every part is applied.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Header {
-    pub source: String,
-    pub volume: String,
-    pub epoch: Epoch,
-    pub seq: u64,
-    pub prior: Option<Hash>,
-    pub resulting: Hash,
-    pub parts: u32,
-    pub pin: PinId,
-    pub expires_ms: u64,
-    pub cursor: Cursor,
-}
-
-/// One part of a commit or snapshot.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Page {
-    pub header: Header,
-    pub part: u32,
-    pub effects: Vec<Effect>,
-}
-
 #[derive(Debug)]
 pub enum Changes {
     /// The cursor is at the last record.
     UpToDate,
-    /// The next commit's first part.
+    /// The next commit's first page.
     Commit(Box<Page>),
 }
 
 struct Pin {
     peer: String,
-    view: Arc<dyn ObjectStore>,
-    header: Header,
-    effects: Vec<Effect>,
-    parts: Vec<Range<usize>>,
-    bytes: usize,
-    deadline: u64,
+    view: Arc<View>,
+    closure: Arc<Closure>,
+    pages: Vec<Page>,
 }
 
 /// Serves one folder's feed to followers.
@@ -158,9 +166,20 @@ pub struct Feed {
     volume: String,
     limits: Limits,
     clock: Clock,
+    ledger: Arc<Ledger>,
+    pending: AtomicUsize,
     pins: Mutex<HashMap<PinId, Pin>>,
     /// The last captured view and the last record it holds; pins own it.
-    view: Mutex<Option<(u64, Weak<dyn ObjectStore>)>>,
+    view: Mutex<Option<(u64, Weak<View>)>>,
+}
+
+/// One acquisition in progress, counted until it ends either way.
+struct Pending<'a>(&'a AtomicUsize);
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Feed {
@@ -177,33 +196,33 @@ impl Feed {
             return invalid("a read-only folder has no feed");
         };
         limits.check()?;
-        if [source, volume]
-            .iter()
-            .any(|n| n.is_empty() || n.len() > 255)
-        {
-            return invalid("feed source and volume are 1 to 255 bytes");
-        }
+        check_name(source)?;
+        check_name(volume)?;
         Ok(Feed {
             shared,
             store: folder.store.clone(),
             source: source.into(),
             volume: volume.into(),
+            ledger: Ledger::new(limits.pin_bytes, limits.segment_bytes, limits.closure_ids),
             limits,
             clock,
+            pending: AtomicUsize::new(0),
             pins: Mutex::new(HashMap::new()),
             view: Mutex::new(None),
         })
     }
 
-    /// The last record, pinned, as a snapshot: every entry an effect from
-    /// no entries, and the cursor to follow it from.
+    /// The last record, pinned, as a snapshot: every entry a patch from no
+    /// entries, and the cursor to follow it from.
     pub fn snapshot(&self, peer: &str) -> FeedResult<Page> {
         let page = self.acquire(peer, |log| {
             // A writable folder is settled when opened: it has a record.
-            let (seq, root) = log.last().ok_or(FeedError::Mismatch)?;
+            let Some((seq, root)) = log.last() else {
+                return Err(Error::Invalid("the feed has no record".into()).into());
+            };
             Ok(Some((seq, None, root)))
         })?;
-        page.ok_or(FeedError::Mismatch)
+        page.ok_or_else(|| Error::Invalid("the feed has no record".into()).into())
     }
 
     /// The commit after `cursor`, pinned, or `UpToDate`.
@@ -212,57 +231,72 @@ impl Feed {
             return Err(FeedError::WrongScope);
         }
         let page = self.acquire(peer, |log| {
+            let requested_seq = cursor.seq;
             if cursor.epoch != log.epoch {
-                return Err(FeedError::EpochChanged);
+                let (expected, actual) = (cursor.epoch, log.epoch);
+                return Err(FeedError::EpochChanged { expected, actual });
             }
-            if cursor.seq < log.first {
-                return Err(FeedError::Gap);
+            if requested_seq < log.first {
+                let oldest_seq = log.first;
+                return Err(FeedError::Gap(GapReason::Retention {
+                    oldest_seq,
+                    requested_seq,
+                }));
             }
-            if log.root(cursor.seq) != Some(cursor.root) {
-                return Err(FeedError::Mismatch);
+            let Some(actual_root) = log.root(requested_seq) else {
+                let latest_seq = log.last().map_or(0, |l| l.0);
+                return Err(FeedError::Gap(GapReason::FutureSeq {
+                    latest_seq,
+                    requested_seq,
+                }));
+            };
+            if actual_root != cursor.root {
+                let (seq, expected_root) = (requested_seq, cursor.root);
+                let r = GapReason::RootMismatch {
+                    seq,
+                    expected_root,
+                    actual_root,
+                };
+                return Err(FeedError::Gap(r));
             }
-            let next = cursor.seq + 1;
+            let next = requested_seq + 1;
             Ok(log.root(next).map(|r| (next, Some(cursor.root), r)))
         })?;
         Ok(page.map_or(Changes::UpToDate, |p| Changes::Commit(Box::new(p))))
     }
 
-    /// Part `n` of a pinned commit.
+    /// Page `n` of a pin.
     pub fn part(&self, peer: &str, pin: &PinId, n: u32) -> FeedResult<Page> {
         let mut pins = self.live_pins();
         let p = owned(&mut pins, peer, pin)?;
-        let Some(range) = p.parts.get(n as usize) else {
+        let Some(page) = p.pages.get(n as usize) else {
             return Err(Error::Invalid(format!("no part {n}")).into());
         };
-        Ok(Page {
-            header: p.header.clone(),
-            part: n,
-            effects: p.effects[range.clone()].to_vec(),
-        })
+        Ok(page.clone())
     }
 
-    /// An object of the pinned generation, its hash checked. Expiry is
-    /// checked again once it is read.
+    /// An object of the pin's closure, its hash checked. Expiry is checked
+    /// again once it is read.
     pub fn object(&self, peer: &str, pin: &PinId, id: &Hash) -> FeedResult<Vec<u8>> {
-        let view = owned(&mut self.live_pins(), peer, pin)?.view.clone();
-        let bytes = view.get(id)?;
+        let (view, closure) = {
+            let mut pins = self.live_pins();
+            let p = owned(&mut pins, peer, pin)?;
+            (p.view.clone(), p.closure.clone())
+        };
+        let Some(&size) = closure.ids.get(id) else {
+            return Err(FeedError::NotInPin);
+        };
+        if size > self.limits.object_bytes {
+            return Err(FeedError::TooLarge(format!("object of {size} bytes")));
+        }
+        let bytes = view.store.get(id)?;
         super::fault::at("feed-object")?;
         owned(&mut self.live_pins(), peer, pin)?;
         Ok(bytes)
     }
 
-    /// Extends a pin by `ttl_ms`, within `lifetime_ms` of its acquisition;
-    /// returns its new expiry.
-    pub fn renew(&self, peer: &str, pin: &PinId) -> FeedResult<u64> {
-        let now = (self.clock)();
-        let mut pins = self.live_pins();
-        let p = owned(&mut pins, peer, pin)?;
-        let expires = (now + self.limits.ttl_ms).min(p.deadline);
-        p.header.expires_ms = p.header.expires_ms.max(expires);
-        Ok(p.header.expires_ms)
-    }
-
-    /// Releases a pin; releasing one that is gone does nothing.
+    /// Releases a pin; releasing one that is gone does nothing. Its bytes
+    /// are released once no read holds it either.
     pub fn release(&self, peer: &str, pin: &PinId) {
         let mut pins = self.live_pins();
         if pins.get(pin).is_some_and(|p| p.peer == peer) {
@@ -271,21 +305,26 @@ impl Feed {
     }
 
     /// Hints of new records; subscribe before replaying from a cursor.
-    pub fn subscribe(&self) -> FeedResult<Subscription> {
-        let (n, max) = (self.limits.notices, self.limits.subscribers);
-        let s = self.shared.subscribers().subscribe(n, max);
+    pub fn subscribe(&self, peer: &str) -> FeedResult<Subscription> {
+        let l = &self.limits;
+        let caps = (l.subscribers, l.subscribers_per_peer);
+        let s = self.shared.subscribers().subscribe(peer, l.notices, caps);
         s.ok_or_else(|| FeedError::Busy("subscriptions".into()))
     }
 
     /// Pins the generation `select` picks under the log, its view captured
     /// there too: garbage collection drops records under the same lock
     /// before it collects, so the view holds every object the pin needs.
+    /// Every quota is checked before the pin is admitted, and whatever was
+    /// charged is released if it is not.
     fn acquire(
         &self,
         peer: &str,
         select: impl FnOnce(&Log) -> FeedResult<Option<(u64, Option<Hash>, Hash)>>,
     ) -> FeedResult<Option<Page>> {
-        drop(self.admit(peer, None)?);
+        let _pending = self.begin()?;
+        super::fault::at("feed-acquire")?;
+        drop(self.admit(peer)?);
         let log = self.shared.log();
         let Some((seq, prior, resulting)) = select(&log)? else {
             return Ok(None);
@@ -293,15 +332,34 @@ impl Feed {
         let epoch = log.epoch;
         let view = self.view(seq, log.last().map_or(seq, |l| l.0))?;
         drop(log);
-        let max = self.limits.commit_effects;
-        let Some(effects) = effects(&*view, prior.as_ref(), &resulting, max)? else {
-            return Err(FeedError::TooLarge(format!("more than {max} effects")));
+        let l = &self.limits;
+        let max = l.commit_effects;
+        let Some(c) = commit(&*view.store, prior.as_ref(), &resulting, max)? else {
+            return Err(FeedError::TooLarge(format!("more than {max} patches")));
         };
-        let parts = self.split(&effects);
-        let bytes = effects.iter().map(Effect::size).sum();
-        let now = (self.clock)();
+        let mut closure = self.ledger.closure();
+        walk(&*view.store, &resulting, &mut closure, l.object_bytes)?;
+        let mut moves = HashMap::new();
+        for (m, witness) in c.moves {
+            if let Some(w) = witness {
+                match add_record(&*view.store, &w, &mut closure, l.object_bytes) {
+                    Ok(()) => {}
+                    // A witness that does not fit leaves plain patches.
+                    Err(FeedError::Busy(_) | FeedError::TooLarge(_)) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            moves.insert(m.to.clone(), m);
+        }
         let mut id = [0; 16];
         getrandom::fill(&mut id).map_err(|e| Error::Io(std::io::Error::other(e)))?;
+        let cursor = Cursor {
+            source: self.source.clone(),
+            volume: self.volume.clone(),
+            epoch,
+            seq,
+            root: resulting,
+        };
         let header = Header {
             source: self.source.clone(),
             volume: self.volume.clone(),
@@ -309,72 +367,52 @@ impl Feed {
             seq,
             prior,
             resulting,
-            parts: parts.len() as u32,
+            cursor: cursor.encode(),
+            parts: 0,
             pin: id,
-            expires_ms: now + self.limits.ttl_ms,
-            cursor: Cursor {
-                source: self.source.clone(),
-                volume: self.volume.clone(),
-                epoch,
-                seq,
-                root: resulting,
-            },
+            expires_ms: (self.clock)().saturating_add(l.ttl_ms),
         };
-        let page = Page {
-            header: header.clone(),
-            part: 0,
-            effects: effects[parts[0].clone()].to_vec(),
-        };
+        let pages = self.split(header, c.patches, moves)?;
+        let meta = pages.iter().map(|p| p.encode().len() as u64).sum();
+        closure.charge(meta)?;
+        let first = pages[0].clone();
         let pin = Pin {
             peer: peer.into(),
             view,
-            header,
-            effects,
-            parts,
-            bytes,
-            deadline: now + self.limits.lifetime_ms,
+            closure: Arc::new(closure),
+            pages,
         };
-        let mut pins = self.admit(peer, Some(&pin))?;
+        let mut pins = self.admit(peer)?;
         pins.insert(id, pin);
-        Ok(Some(page))
+        Ok(Some(first))
     }
 
-    /// The pins, after the quotas admit one more for `peer` (and `pin`'s
-    /// bytes and view, once it is built).
-    fn admit(
-        &self,
-        peer: &str,
-        pin: Option<&Pin>,
-    ) -> FeedResult<MutexGuard<'_, HashMap<PinId, Pin>>> {
+    fn begin(&self) -> FeedResult<Pending<'_>> {
+        let n = self.pending.fetch_add(1, Ordering::SeqCst);
+        let p = Pending(&self.pending);
+        if n >= self.limits.pending {
+            return Err(FeedError::Busy("acquisitions".into()));
+        }
+        Ok(p)
+    }
+
+    /// The pins, once the count quotas admit one more for `peer`.
+    fn admit(&self, peer: &str) -> FeedResult<MutexGuard<'_, HashMap<PinId, Pin>>> {
         let pins = self.live_pins();
         let l = &self.limits;
-        let busy = |what: &str| Err(FeedError::Busy(what.into()));
         if pins.len() >= l.pins {
-            return busy("pins");
+            return Err(FeedError::Busy("pins".into()));
         }
         if pins.values().filter(|p| p.peer == peer).count() >= l.pins_per_peer {
-            return busy("pins of this peer");
-        }
-        let Some(pin) = pin else {
-            return Ok(pins);
-        };
-        if pins.values().map(|p| p.bytes).sum::<usize>() + pin.bytes > l.pinned_bytes {
-            return busy("pinned bytes");
-        }
-        let views: HashSet<*const ()> = pins
-            .values()
-            .chain([pin])
-            .map(|p| Arc::as_ptr(&p.view) as *const ())
-            .collect();
-        if views.len() > l.views {
-            return busy("pinned generations");
+            return Err(FeedError::Busy("pins of this peer".into()));
         }
         Ok(pins)
     }
 
     /// A view holding record `seq`: the last captured one if it holds it
-    /// and a pin still owns it, else a new one, which holds `last`.
-    fn view(&self, seq: u64, last: u64) -> Result<Arc<dyn ObjectStore>> {
+    /// and something still owns it, else a new one, which holds `last`,
+    /// captured within the ledger's bytes.
+    fn view(&self, seq: u64, last: u64) -> FeedResult<Arc<View>> {
         let mut cached = self.view.lock().unwrap_or_else(|e| e.into_inner());
         let reuse = cached
             .as_ref()
@@ -383,33 +421,84 @@ impl Feed {
         if let Some(view) = reuse {
             return Ok(view);
         }
-        let view = self.store.read_view()?;
+        let Some(view) = self.ledger.capture(&*self.store, self.limits.generations)? else {
+            return Err(FeedError::Busy(
+                "retained segment bytes or generations".into(),
+            ));
+        };
         *cached = Some((last, Arc::downgrade(&view)));
         Ok(view)
     }
 
-    /// Splits effects into parts within the page bounds; at least one.
-    fn split(&self, effects: &[Effect]) -> Vec<Range<usize>> {
-        let (mut parts, mut start, mut bytes) = (Vec::new(), 0, 0);
-        for (i, e) in effects.iter().enumerate() {
-            let full =
-                i - start == self.limits.part_effects || bytes + e.size() > self.limits.part_bytes;
-            if full {
-                parts.push(start..i);
-                (start, bytes) = (i, 0);
+    /// Splits a commit into pages of at most `part_effects` patches and
+    /// moves and `part_bytes` encoded; a move goes with its destination.
+    /// At least one page, each with at least one patch unless it is the
+    /// only one.
+    fn split(
+        &self,
+        mut header: Header,
+        patches: Vec<Patch>,
+        mut moves: HashMap<String, WitnessedMove>,
+    ) -> FeedResult<Vec<Page>> {
+        let l = &self.limits;
+        let fixed = header_len(&header);
+        let mut parts: Vec<(Vec<Patch>, Vec<WitnessedMove>, usize)> = vec![(vec![], vec![], fixed)];
+        for p in patches {
+            let m = moves.remove(p.path());
+            let (bytes, count) = (
+                patch_len(&p) + m.as_ref().map_or(0, move_len),
+                1 + m.is_some() as usize,
+            );
+            if fixed + bytes > l.part_bytes {
+                return Err(FeedError::TooLarge(format!(
+                    "patch of {} for one page",
+                    p.path()
+                )));
             }
-            bytes += e.size();
+            // The last part exists: it was made above or below.
+            let full = parts.last().is_some_and(|(ps, ms, b)| {
+                !ps.is_empty()
+                    && (ps.len() + ms.len() + count > l.part_effects || b + bytes > l.part_bytes)
+            });
+            if full {
+                parts.push((vec![], vec![], fixed));
+            }
+            if let Some(last) = parts.last_mut() {
+                last.0.push(p);
+                last.1.extend(m);
+                last.2 += bytes;
+            }
         }
-        parts.push(start..effects.len());
-        parts
+        if parts.len() > l.commit_parts {
+            return Err(FeedError::TooLarge(format!(
+                "more than {} pages",
+                l.commit_parts
+            )));
+        }
+        header.parts = parts.len() as u32;
+        let pages = parts
+            .into_iter()
+            .enumerate()
+            .map(|(i, (patches, moves, _))| Page {
+                header: header.clone(),
+                part: i as u32,
+                patches,
+                moves,
+            });
+        Ok(pages.collect())
     }
 
     /// The pins, without those expired.
     fn live_pins(&self) -> MutexGuard<'_, HashMap<PinId, Pin>> {
         let now = (self.clock)();
         let mut pins = self.pins.lock().unwrap_or_else(|e| e.into_inner());
-        pins.retain(|_, p| p.header.expires_ms > now);
+        pins.retain(|_, p| p.pages[0].header.expires_ms > now);
         pins
+    }
+
+    #[cfg(test)]
+    fn charged(&self) -> (u64, u64, usize) {
+        self.ledger.charged()
     }
 }
 

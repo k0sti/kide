@@ -274,14 +274,19 @@ fn parse(b: &[u8]) -> Option<(Hash, u32, u64)> {
 }
 
 impl ObjectStore for OpfsStore {
-    fn read_view(&self) -> Result<Arc<dyn ObjectStore>> {
+    fn read_view_within(&self, max: u64) -> Result<Option<(Arc<dyn ObjectStore>, u64)>> {
         let state = self.state();
+        // The view copies every present object.
+        let bytes: u64 = state.present.values().map(|l| l.len as u64).sum();
+        if bytes > max {
+            return Ok(None);
+        }
         let objects = state
             .present
             .keys()
             .map(|id| Ok((*id, state.get(id)?)))
             .collect::<Result<_>>()?;
-        Ok(Arc::new(ReadView(objects)))
+        Ok(Some((Arc::new(ReadView(objects)), bytes)))
     }
     fn has(&self, id: &Hash) -> Result<bool> {
         Ok(self.state().present.contains_key(id))
@@ -329,8 +334,12 @@ impl ObjectStore for OpfsStore {
 struct ReadView(HashMap<Hash, Vec<u8>>);
 
 impl ObjectStore for ReadView {
-    fn read_view(&self) -> Result<Arc<dyn ObjectStore>> {
-        Ok(Arc::new(Self(self.0.clone())))
+    fn read_view_within(&self, max: u64) -> Result<Option<(Arc<dyn ObjectStore>, u64)>> {
+        let bytes: u64 = self.0.values().map(|b| b.len() as u64).sum();
+        if bytes > max {
+            return Ok(None);
+        }
+        Ok(Some((Arc::new(Self(self.0.clone())), bytes)))
     }
     fn has(&self, id: &Hash) -> Result<bool> {
         Ok(self.0.contains_key(id))

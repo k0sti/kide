@@ -68,6 +68,29 @@ fn read_views(s: &dyn ObjectStore) {
     s.clear().unwrap();
     let empty = s.read_view().unwrap();
     assert!(matches!(empty.clear(), Err(Error::Invalid(_))));
+    bounded_views(s);
+}
+
+/// `read_view_within` captures only within its bound, and its figure
+/// covers at least the bytes the view holds.
+fn bounded_views(s: &dyn ObjectStore) {
+    let objects: Vec<Vec<u8>> = (0..20u8).map(|i| vec![i; 100 + i as usize]).collect();
+    for o in &objects {
+        s.put(o).unwrap();
+    }
+    s.sync().unwrap();
+    let (view, bytes) = s.read_view_within(u64::MAX).unwrap().unwrap();
+    let content: u64 = objects.iter().map(|o| o.len() as u64).sum();
+    assert!(bytes >= content, "{bytes} < {content}");
+    object_store_read(&*view, &objects);
+    assert!(s.read_view_within(bytes - 1).unwrap().is_none());
+    let (again, exact) = s.read_view_within(bytes).unwrap().unwrap();
+    assert_eq!(exact, bytes, "the same generation, the same figure");
+    object_store_read(&*again, &objects);
+    let (nested, n) = view.read_view_within(u64::MAX).unwrap().unwrap();
+    assert!(n >= content);
+    assert!(view.read_view_within(n - 1).unwrap().is_none());
+    object_store_read(&*nested, &objects);
 }
 
 /// The read half of the suite, for a read-only view: `store` holds exactly
@@ -265,12 +288,21 @@ mod tests {
     }
 
     impl ObjectStore for Fake {
-        fn read_view(&self) -> Result<std::sync::Arc<dyn ObjectStore>> {
-            Ok(std::sync::Arc::new(Self {
+        fn read_view_within(
+            &self,
+            max: u64,
+        ) -> Result<Option<(std::sync::Arc<dyn ObjectStore>, u64)>> {
+            let map = self.map.lock().unwrap();
+            let bytes = map.values().map(|b| b.len() as u64).sum();
+            if bytes > max {
+                return Ok(None);
+            }
+            let view = std::sync::Arc::new(Self {
                 unchecked: self.unchecked,
                 read_only: true,
-                map: Mutex::new(self.map.lock().unwrap().clone()),
-            }))
+                map: Mutex::new(map.clone()),
+            });
+            Ok(Some((view, bytes)))
         }
         fn has(&self, id: &Hash) -> Result<bool> {
             Ok(self.map.lock().unwrap().contains_key(id))

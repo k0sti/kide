@@ -1,11 +1,13 @@
 use super::*;
 use crate::change::Rescan;
 use crate::conformance::TempDir;
+use crate::folder::feed::patch::{Patch, WitnessedMove};
 use crate::folder::feed::{Notice, fault};
 use crate::folder::gc::gc;
 use crate::folder::moves::move_path;
 use crate::folder::scan::scan;
 use crate::format::manifest::PathEntry;
+use crate::format::record::Record;
 use crate::load::read_manifest;
 use crate::names::Platform;
 use crate::time::now_secs;
@@ -28,14 +30,19 @@ fn limits() -> Limits {
     Limits {
         pins: 8,
         pins_per_peer: 4,
-        views: 4,
-        pinned_bytes: 1 << 20,
+        generations: 4,
+        pending: 2,
+        pin_bytes: 1 << 20,
+        segment_bytes: 1 << 30,
+        closure_ids: 10_000,
         commit_effects: 1000,
+        commit_parts: 100,
         part_effects: 2,
         part_bytes: MIN_PART_BYTES,
+        object_bytes: 1 << 20,
         ttl_ms: 1000,
-        lifetime_ms: 3000,
         subscribers: 2,
+        subscribers_per_peer: 2,
         notices: 2,
     }
 }
@@ -87,22 +94,26 @@ impl Fx {
     }
 }
 
-/// A follower's replica of the entries: every page applied in order.
+/// A follower's replica of the entries: every page decoded from its bytes,
+/// checked against the replica, and applied in order.
 #[derive(Default)]
 struct Replica(BTreeMap<String, PathEntry>);
 
 impl Replica {
-    fn apply(&mut self, effects: &[Effect]) {
-        for e in effects {
-            match e {
-                Effect::Upsert { entry, .. } | Effect::Tombstone { entry } => {
+    fn apply(&mut self, page: &Page) {
+        let bytes = page.encode();
+        assert!(bytes.len() <= MIN_PART_BYTES, "{} bytes", bytes.len());
+        assert_eq!(&Page::decode(&bytes).unwrap(), page);
+        let snapshot = page.header.prior.is_none();
+        for p in &page.patches {
+            let had = self.0.get(p.path()).map(|e| e.version);
+            match p {
+                Patch::Upsert { entry, prior } | Patch::Tombstone { entry, prior } => {
+                    assert_eq!(*prior, if snapshot { None } else { had }, "{}", entry.path);
                     self.0.insert(entry.path.clone(), entry.clone());
                 }
-                Effect::Move { from, to, .. } => {
-                    self.0.insert(from.path.clone(), from.clone());
-                    self.0.insert(to.path.clone(), to.clone());
-                }
-                Effect::Removed { path } => {
+                Patch::Remove { path, prior } => {
+                    assert_eq!(Some(*prior), had);
                     self.0.remove(path);
                 }
             }
@@ -112,14 +123,18 @@ impl Replica {
     /// Every part of the commit or snapshot that `first` starts.
     fn take(&mut self, feed: &Feed, first: Page) -> Cursor {
         let h = first.header.clone();
-        self.apply(&first.effects);
+        if h.prior.is_none() {
+            self.0.clear();
+        }
+        self.apply(&first);
         for n in 1..h.parts {
             let page = feed.part("f", &h.pin, n).unwrap();
-            assert_eq!(page.header.resulting, h.resulting);
-            self.apply(&page.effects);
+            assert_eq!(page.header, h);
+            assert!(!page.patches.is_empty());
+            self.apply(&page);
         }
         feed.release("f", &h.pin);
-        h.cursor
+        Cursor::decode(&h.cursor).unwrap()
     }
 
     /// Replays to the last record.
@@ -135,6 +150,15 @@ impl Replica {
             }
         }
     }
+}
+
+/// The content root of the first patch's record, read through the pin.
+fn content(feed: &Feed, page: &Page) -> Hash {
+    let Patch::Upsert { entry, .. } = &page.patches[0] else {
+        panic!("{:?}", page.patches)
+    };
+    let record = feed.object("f", &page.header.pin, &entry.version).unwrap();
+    Record::decode(&record).unwrap().root
 }
 
 #[test]
@@ -155,40 +179,59 @@ fn a_snapshot_and_its_replay_reach_every_publication() {
     let cursor = replica.follow(&feed, cursor);
     assert_eq!((cursor.seq, cursor.root), feed.shared.state().last.unwrap());
     assert_eq!(replica.0, fx.manifest());
-    assert!(matches!(
-        replica.0["d/1.md"].clone(),
-        PathEntry { size: 0, .. }
-    ));
+    assert!(matches!(replica.0["d/1.md"], PathEntry { size: 0, .. }));
+    assert_eq!(feed.charged(), (0, 0, 0), "released pins hold nothing");
 }
 
 #[test]
-fn moves_are_explicit_and_renames_are_not_guessed() {
+fn an_empty_volume_is_one_empty_page() {
+    let fx = Fx::new();
+    let feed = fx.feed(limits());
+    let page = feed.snapshot("f").unwrap();
+    assert_eq!((page.header.parts, page.patches.len()), (1, 0));
+    assert_eq!(Page::decode(&page.encode()).unwrap(), page);
+}
+
+#[test]
+fn moves_are_witnessed_and_renames_are_not_guessed() {
     let mut fx = Fx::new();
     fx.write("a.md", b"same bytes\n");
     fx.write("dir/x", b"x");
-    let feed = fx.feed(limits());
+    let feed = fx.feed(Limits {
+        part_effects: 8,
+        ..limits()
+    });
     let mut replica = Replica::default();
     let cursor = replica.take(&feed, feed.snapshot("f").unwrap());
+    let before = fx.manifest();
     move_path(&mut fx.folder, &fx.ws, "a.md", "b.md").unwrap();
     let Changes::Commit(page) = feed.changes("f", &cursor).unwrap() else {
         panic!("a commit");
     };
-    let moved = page
-        .effects
-        .iter()
-        .find(|e| matches!(e, Effect::Move { .. }));
-    let Some(Effect::Move { from, to, .. }) = moved else {
-        panic!("{:?}", page.effects);
-    };
-    assert_eq!((from.path.as_str(), to.path.as_str()), ("a.md", "b.md"));
-    assert!(from.version != Hash::ZERO, "the source's tombstone entry");
-    assert_eq!(page.effects.len(), 1, "the tombstone is folded in");
+    let after = fx.manifest();
+    assert_eq!(
+        page.moves,
+        [WitnessedMove {
+            from: "a.md".into(),
+            to: "b.md".into(),
+            from_version: after["a.md"].version,
+            to_version: after["b.md"].version,
+        }]
+    );
+    assert!(
+        matches!(&page.patches[0], Patch::Tombstone { prior: Some(v), .. } if *v == before["a.md"].version)
+    );
     let cursor = replica.take(&feed, *page);
     move_path(&mut fx.folder, &fx.ws, "dir/", "moved/").unwrap();
     let Changes::Commit(page) = feed.changes("f", &cursor).unwrap() else {
         panic!("a commit");
     };
-    assert!(matches!(&page.effects[..], [Effect::Move { from, .. }] if from.path == "dir/x"));
+    let ends: Vec<_> = page
+        .moves
+        .iter()
+        .map(|m| (m.from.as_str(), m.to.as_str()))
+        .collect();
+    assert_eq!(ends, [("dir/x", "moved/x")]);
     let cursor = replica.take(&feed, *page);
     // Same bytes under another name, without a move: no lineage.
     fs::rename(fx.tmp.path().join("b.md"), fx.tmp.path().join("c.md")).unwrap();
@@ -197,17 +240,52 @@ fn moves_are_explicit_and_renames_are_not_guessed() {
         panic!("a commit");
     };
     let kinds: Vec<_> = page
-        .effects
+        .patches
         .iter()
-        .map(|e| match e {
-            Effect::Tombstone { entry } => format!("tombstone {}", entry.path),
-            Effect::Upsert { entry, .. } => format!("upsert {}", entry.path),
+        .map(|p| match p {
+            Patch::Tombstone { entry, .. } => format!("tombstone {}", entry.path),
+            Patch::Upsert { entry, .. } => format!("upsert {}", entry.path),
             other => format!("{other:?}"),
         })
         .collect();
     assert_eq!(kinds, ["tombstone b.md", "upsert c.md"]);
+    assert!(page.moves.is_empty());
     replica.take(&feed, *page);
     assert_eq!(replica.0, fx.manifest());
+}
+
+#[test]
+fn pages_decode_strictly() {
+    let mut fx = Fx::new();
+    fx.write("a", b"x");
+    let feed = fx.feed(limits());
+    let page = feed.snapshot("f").unwrap();
+    let bytes = page.encode();
+    let mut longer = bytes.clone();
+    longer.push(0);
+    assert!(matches!(Page::decode(&longer), Err(Error::Invalid(_))));
+    assert!(matches!(
+        Page::decode(&bytes[..bytes.len() - 1]),
+        Err(Error::Invalid(_))
+    ));
+    let mut version = bytes.clone();
+    version[0] = 2;
+    assert!(matches!(
+        Page::decode(&version),
+        Err(Error::Incompatible(_))
+    ));
+    let mut format = bytes.clone();
+    format[4] ^= 1;
+    assert!(matches!(Page::decode(&format), Err(Error::Incompatible(_))));
+    let mut other = page.clone();
+    other.part = other.header.parts;
+    assert!(Page::decode(&other.encode()).is_err(), "part past the last");
+    let mut other = page.clone();
+    other.header.seq += 1;
+    assert!(Page::decode(&other.encode()).is_err(), "cursor not its own");
+    let mut other = page.clone();
+    other.patches.push(other.patches[0].clone());
+    assert!(Page::decode(&other.encode()).is_err(), "a path twice");
 }
 
 #[test]
@@ -219,15 +297,14 @@ fn expiry_while_paging_refuses_and_never_serves_a_newer_generation() {
     let feed = fx.feed(limits());
     let snap = feed.snapshot("f").unwrap();
     let h = snap.header.clone();
+    assert_eq!(h.expires_ms, 1_000_000 + 1000);
     fx.advance(999);
     assert!(feed.part("f", &h.pin, 1).is_ok(), "before expiry");
     fx.advance(1);
     assert!(matches!(feed.part("f", &h.pin, 1), Err(FeedError::Expired)));
-    assert!(matches!(feed.renew("f", &h.pin), Err(FeedError::Expired)));
-    // A newer publication meanwhile: a cursor still gets its next commit.
+    assert_eq!(feed.charged(), (0, 0, 0), "an expired pin holds nothing");
     let mut replica = Replica::default();
-    let snap = feed.snapshot("f").unwrap();
-    let cursor = replica.take(&feed, snap);
+    let cursor = replica.take(&feed, feed.snapshot("f").unwrap());
     fx.write("later", b"1");
     fx.write("later", b"2");
     let Changes::Commit(page) = feed.changes("f", &cursor).unwrap() else {
@@ -235,8 +312,7 @@ fn expiry_while_paging_refuses_and_never_serves_a_newer_generation() {
     };
     assert_eq!(page.header.seq, cursor.seq + 1);
     fx.advance(1000);
-    let again = feed.changes("f", &cursor).unwrap();
-    let Changes::Commit(again) = again else {
+    let Changes::Commit(again) = feed.changes("f", &cursor).unwrap() else {
         panic!()
     };
     assert_eq!(
@@ -248,48 +324,62 @@ fn expiry_while_paging_refuses_and_never_serves_a_newer_generation() {
 }
 
 #[test]
-fn expiry_during_an_object_read_refuses_the_bytes() {
+fn objects_are_served_only_from_the_pins_closure() {
     let mut fx = Fx::new();
     fx.write("a", b"content");
     let feed = fx.feed(limits());
+    let old = fx.manifest()["a"].version;
+    fx.write("a", b"newer");
     let snap = feed.snapshot("f").unwrap();
     let pin = snap.header.pin;
-    let Effect::Upsert { content, .. } = snap.effects[0].clone() else {
-        panic!()
-    };
-    let stored = fx.folder.store.get(&content).unwrap();
-    assert_eq!(feed.object("f", &pin, &content).unwrap(), stored);
+    let root = content(&feed, &snap);
+    let stored = fx.folder.store.get(&root).unwrap();
+    assert_eq!(feed.object("f", &pin, &root).unwrap(), stored);
+    assert!(fx.folder.store.has(&old).unwrap());
+    assert!(matches!(
+        feed.object("f", &pin, &old),
+        Err(FeedError::NotInPin)
+    ));
+    assert!(matches!(
+        feed.object("g", &pin, &root),
+        Err(FeedError::Expired)
+    ));
     let now = fx.now.clone();
     fault::hook("feed-object", move || {
         now.fetch_add(5000, Ordering::SeqCst);
     });
     assert!(matches!(
-        feed.object("f", &pin, &content),
-        Err(FeedError::Expired)
-    ));
-    assert!(matches!(
-        feed.object("g", &pin, &content),
+        feed.object("f", &pin, &root),
         Err(FeedError::Expired)
     ));
 }
 
 #[test]
-fn renewal_is_bounded_by_the_lifetime_and_pins_are_per_peer() {
+fn a_read_in_flight_keeps_its_charge_after_release() {
     let mut fx = Fx::new();
-    fx.write("a", b"x");
-    let feed = fx.feed(limits());
-    let pin = feed.snapshot("f").unwrap().header.pin;
-    assert!(matches!(feed.renew("g", &pin), Err(FeedError::Expired)));
-    feed.release("g", &pin);
-    let mut expires = 0;
-    for _ in 0..5 {
-        fx.advance(900);
-        expires = feed.renew("f", &pin).unwrap_or(expires);
-    }
-    assert_eq!(expires, 1_000_000 + 3000, "never past the lifetime");
-    fx.advance(1000);
-    assert!(matches!(feed.part("f", &pin, 0), Err(FeedError::Expired)));
-    feed.release("f", &pin);
+    fx.write("a", b"content");
+    let feed = Arc::new(fx.feed(limits()));
+    let snap = feed.snapshot("f").unwrap();
+    let pin = snap.header.pin;
+    let root = content(&feed, &snap);
+    let held = feed.charged();
+    assert!(held.0 > 0 && held.1 > 0 && held.2 == 1, "{held:?}");
+    let (f2, seen) = (feed.clone(), Arc::new(Mutex::new(None)));
+    let s2 = seen.clone();
+    fault::hook("feed-object", move || {
+        f2.release("f", &pin);
+        *s2.lock().unwrap() = Some(f2.charged());
+    });
+    assert!(matches!(
+        feed.object("f", &pin, &root),
+        Err(FeedError::Expired)
+    ));
+    assert_eq!(
+        seen.lock().unwrap().unwrap(),
+        held,
+        "the read still owns it"
+    );
+    assert_eq!(feed.charged(), (0, 0, 0));
 }
 
 #[test]
@@ -298,40 +388,100 @@ fn quotas_refuse_before_pinning() {
     for i in 0..5 {
         fx.write(&format!("{i}"), b"x");
     }
-    let one = Limits {
+    let feed = fx.feed(Limits {
         pins_per_peer: 1,
         ..limits()
-    };
-    let feed = fx.feed(one);
+    });
     let pin = feed.snapshot("f").unwrap().header.pin;
     assert!(matches!(feed.snapshot("f"), Err(FeedError::Busy(_))));
     feed.snapshot("g").unwrap();
     feed.release("f", &pin);
     feed.snapshot("f").unwrap();
-    let small = Limits {
+    let too_large = |l: Limits| {
+        let r = fx.feed(l).snapshot("f");
+        assert!(matches!(r, Err(FeedError::TooLarge(_))), "{r:?}");
+    };
+    too_large(Limits {
         commit_effects: 4,
         ..limits()
-    };
-    let r = fx.feed(small).snapshot("f");
-    assert!(matches!(r, Err(FeedError::TooLarge(_))), "{r:?}");
-    let bytes = Limits {
-        pinned_bytes: 1000,
+    });
+    too_large(Limits {
+        commit_parts: 2,
         ..limits()
-    };
-    let feed = fx.feed(bytes);
+    });
+    too_large(Limits {
+        closure_ids: 2,
+        ..limits()
+    });
+    too_large(Limits {
+        pin_bytes: 100,
+        ..limits()
+    });
+    // Room for one pin's bytes: a second, sharing the same objects but
+    // with its own pages, waits.
+    let one = fx.feed(limits());
+    one.snapshot("f").unwrap();
+    let need = one.charged().0;
+    let feed = fx.feed(Limits {
+        pin_bytes: need + need / 4,
+        ..limits()
+    });
     feed.snapshot("f").unwrap();
     assert!(matches!(feed.snapshot("f"), Err(FeedError::Busy(_))));
-    let bad = Limits {
-        part_effects: 257,
+    // Backing bytes: none fit, so nothing is captured.
+    let feed = fx.feed(Limits {
+        segment_bytes: 10,
         ..limits()
-    };
+    });
+    assert!(matches!(feed.snapshot("f"), Err(FeedError::Busy(_))));
+    assert_eq!(feed.charged(), (0, 0, 0));
     let clock: Clock = Arc::new(|| 0);
-    assert!(Feed::new(&fx.folder, "p", "v", bad, clock.clone()).is_err());
-    let zero = Limits {
-        views: 0,
+    for bad in [
+        Limits {
+            part_effects: 257,
+            ..limits()
+        },
+        Limits {
+            generations: 0,
+            ..limits()
+        },
+        Limits {
+            segment_bytes: 0,
+            ..limits()
+        },
+    ] {
+        assert!(Feed::new(&fx.folder, "p", "v", bad, clock.clone()).is_err());
+    }
+    for name in ["", ".", "..", "a/b", "ä", &"n".repeat(129)] {
+        assert!(Feed::new(&fx.folder, name, "v", limits(), clock.clone()).is_err());
+    }
+}
+
+#[test]
+fn distinct_generations_and_acquisitions_are_bounded() {
+    let mut fx = Fx::new();
+    fx.write("a", b"1");
+    let feed = Arc::new(fx.feed(Limits {
+        generations: 1,
+        pending: 1,
         ..limits()
-    };
-    assert!(Feed::new(&fx.folder, "p", "v", zero, clock).is_err());
+    }));
+    let f = feed.snapshot("f").unwrap().header.pin;
+    let g = feed.snapshot("g").unwrap().header.pin;
+    fx.write("a", b"2");
+    assert!(
+        matches!(feed.snapshot("f"), Err(FeedError::Busy(_))),
+        "a second generation"
+    );
+    feed.release("f", &f);
+    feed.release("g", &g);
+    let (f2, seen) = (feed.clone(), Arc::new(Mutex::new(Vec::new())));
+    let s2 = seen.clone();
+    fault::hook("feed-acquire", move || {
+        s2.lock().unwrap().push(f2.snapshot("h").map(|_| ()));
+    });
+    assert!(feed.snapshot("f").is_ok());
+    assert!(matches!(seen.lock().unwrap()[0], Err(FeedError::Busy(_))));
 }
 
 #[test]
@@ -351,22 +501,37 @@ fn cursors_of_another_scope_epoch_or_history_are_refused() {
         root: Hash([1; 32]),
         ..cursor.clone()
     };
-    assert!(matches!(refused(&forged), FeedError::Mismatch));
+    let mismatch = GapReason::RootMismatch {
+        seq: cursor.seq,
+        expected_root: forged.root,
+        actual_root: cursor.root,
+    };
+    assert!(matches!(refused(&forged), FeedError::Gap(r) if r == mismatch));
     let future = Cursor {
         seq: cursor.seq + 5,
         ..cursor.clone()
     };
-    assert!(matches!(refused(&future), FeedError::Mismatch));
+    let ahead = GapReason::FutureSeq {
+        latest_seq: cursor.seq,
+        requested_seq: cursor.seq + 5,
+    };
+    assert!(matches!(refused(&future), FeedError::Gap(r) if r == ahead));
     let old_epoch = Cursor {
         epoch: [0; 16],
         ..cursor.clone()
     };
-    assert!(matches!(refused(&old_epoch), FeedError::EpochChanged));
+    let FeedError::EpochChanged { expected, actual } = refused(&old_epoch) else {
+        panic!()
+    };
+    assert_eq!((expected, actual), ([0; 16], cursor.epoch));
     // Garbage collection drops the records before the head.
     let old = cursor.clone();
     fx.write("a", b"y");
     gc(&fx.folder, now_secs() + 31 * DAY).unwrap();
-    assert!(matches!(refused(&old), FeedError::Gap));
+    assert!(matches!(
+        refused(&old),
+        FeedError::Gap(GapReason::Retention { requested_seq, .. }) if requested_seq == old.seq
+    ));
     drop(feed);
     drop(fx.folder);
     Folder::reset_feed(fx.tmp.path()).unwrap();
@@ -374,7 +539,7 @@ fn cursors_of_another_scope_epoch_or_history_are_refused() {
     let feed = fx.feed(limits());
     assert!(matches!(
         feed.changes("f", &old).unwrap_err(),
-        FeedError::EpochChanged
+        FeedError::EpochChanged { .. }
     ));
 }
 
@@ -384,16 +549,13 @@ fn a_pin_keeps_its_generation_through_garbage_collection() {
     fx.write("a.bin", b"old content");
     let feed = fx.feed(limits());
     let snap = feed.snapshot("f").unwrap();
-    let Effect::Upsert { content, .. } = snap.effects[0].clone() else {
-        panic!()
-    };
-    let stored = fx.folder.store.get(&content).unwrap();
+    let root = content(&feed, &snap);
+    let stored = fx.folder.store.get(&root).unwrap();
     fx.write("a.bin", b"new content");
     let r = gc(&fx.folder, now_secs() + 31 * DAY).unwrap();
     assert!(r.removed > 0);
-    assert!(!fx.folder.store.has(&content).unwrap(), "collected");
-    let pin = snap.header.pin;
-    assert_eq!(feed.object("f", &pin, &content).unwrap(), stored);
+    assert!(!fx.folder.store.has(&root).unwrap(), "collected");
+    assert_eq!(feed.object("f", &snap.header.pin, &root).unwrap(), stored);
 }
 
 #[test]
@@ -410,39 +572,38 @@ fn a_pin_taken_between_pruning_and_collecting_is_whole() {
     fault::hook("gc-collect", move || {
         // Records before the head are gone; the old cursor has a gap.
         s2.lock().unwrap().push(f2.changes("f", &c2).map(|_| ()));
-        let snap = f2.snapshot("f").unwrap();
-        s2.lock().unwrap().push(Ok(()));
-        f2.release("f", &snap.header.pin);
         let page = f2.snapshot("f").unwrap();
-        let Effect::Upsert { content, .. } = &page.effects[0] else {
-            panic!()
-        };
-        let got = f2.object("f", &page.header.pin, content).map(|_| ());
+        let root = content(&f2, &page);
+        let got = f2.object("f", &page.header.pin, &root).map(|_| ());
         s2.lock().unwrap().push(got);
     });
     gc(&fx.folder, now_secs() + 31 * DAY).unwrap();
     let seen = seen.lock().unwrap();
-    assert!(matches!(seen[0], Err(FeedError::Gap)));
-    assert!(seen[1..].iter().all(|r| r.is_ok()));
-    // The pin is still served once the objects are collected.
+    assert!(matches!(
+        seen[0],
+        Err(FeedError::Gap(GapReason::Retention { .. }))
+    ));
+    assert!(seen[1].is_ok());
     drop(seen);
     let page = feed.snapshot("f").unwrap();
-    let Effect::Upsert { content, .. } = &page.effects[0] else {
-        panic!()
-    };
-    let stored = fx.folder.store.get(content).unwrap();
-    assert_eq!(feed.object("f", &page.header.pin, content).unwrap(), stored);
+    let root = content(&feed, &page);
+    let stored = fx.folder.store.get(&root).unwrap();
+    assert_eq!(feed.object("f", &page.header.pin, &root).unwrap(), stored);
 }
 
 #[test]
 fn notices_are_hints_and_an_overflow_asks_for_a_replay() {
     let mut fx = Fx::new();
-    let feed = fx.feed(limits());
-    let a = feed.subscribe().unwrap();
-    let b = feed.subscribe().unwrap();
-    assert!(matches!(feed.subscribe(), Err(FeedError::Busy(_))));
+    let feed = fx.feed(Limits {
+        subscribers_per_peer: 1,
+        ..limits()
+    });
+    let a = feed.subscribe("f").unwrap();
+    assert!(matches!(feed.subscribe("f"), Err(FeedError::Busy(_))));
+    let b = feed.subscribe("g").unwrap();
+    assert!(matches!(feed.subscribe("h"), Err(FeedError::Busy(_))));
     drop(b);
-    let _b = feed.subscribe().unwrap();
+    let _b = feed.subscribe("h").unwrap();
     let wait = Duration::from_millis(1);
     assert_eq!(a.wait(wait), Notice::Quiet);
     fx.write("a", b"1");
@@ -453,4 +614,38 @@ fn notices_are_hints_and_an_overflow_asks_for_a_replay() {
     assert_eq!(a.wait(wait), Notice::Published(2));
     assert_eq!(a.wait(wait), Notice::Published(3));
     assert_eq!(a.wait(wait), Notice::Resync, "the fourth overflowed");
+}
+
+#[test]
+fn a_move_onto_old_history_is_witnessed_by_its_join_alone() {
+    let mut fx = Fx::new();
+    fx.write("a.md", b"moving\n");
+    fx.write("b.md", b"was here\n");
+    fx.remove("b.md");
+    let feed = fx.feed(Limits {
+        part_effects: 8,
+        ..limits()
+    });
+    let mut replica = Replica::default();
+    let cursor = replica.take(&feed, feed.snapshot("f").unwrap());
+    let before = fx.manifest();
+    move_path(&mut fx.folder, &fx.ws, "a.md", "b.md").unwrap();
+    let Changes::Commit(page) = feed.changes("f", &cursor).unwrap() else {
+        panic!("a commit");
+    };
+    let [m] = &page.moves[..] else {
+        panic!("{:?}", page.moves)
+    };
+    assert_eq!((m.from.as_str(), m.to.as_str()), ("a.md", "b.md"));
+    let pin = &page.header.pin;
+    let to = Record::decode(&feed.object("f", pin, &m.to_version).unwrap()).unwrap();
+    let join = Record::decode(&feed.object("f", pin, &to.parents[0]).unwrap()).unwrap();
+    assert!(join.is_merge() && join.parents.contains(&before["a.md"].version));
+    // Nothing further back is admitted.
+    assert!(matches!(
+        feed.object("f", pin, &before["b.md"].version),
+        Err(FeedError::NotInPin)
+    ));
+    replica.take(&feed, *page);
+    assert_eq!(replica.0, fx.manifest());
 }
