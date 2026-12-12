@@ -19,16 +19,19 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Long ago, so that written files are not racy.
 pub const OLD: i64 = 1_600_000_000_000_000_000;
 
-/// A distinct, increasing mtime for every write, a second apart.
+/// A distinct, increasing mtime for every write, a second apart. Each test
+/// runs on its own thread and counts from `OLD`, so its mtimes, and the
+/// trees they shape, never depend on which tests ran before it.
 pub fn tick() -> i64 {
-    static T: AtomicI64 = AtomicI64::new(0);
-    OLD + 1_000_000_000 * T.fetch_add(1, Ordering::Relaxed)
+    thread_local! {
+        static T: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    }
+    OLD + 1_000_000_000 * T.replace(T.get() + 1)
 }
 
 pub struct Device {
