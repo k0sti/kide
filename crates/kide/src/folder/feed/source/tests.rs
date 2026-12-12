@@ -951,3 +951,24 @@ fn a_feed_behind_head_never_says_up_to_date() {
         cursor = replica.follow(&feed, cursor);
     }
 }
+
+#[test]
+fn a_subscription_never_outlives_a_fence_it_raced() {
+    let fx = Fx::new();
+    let feed = fx.feed(limits());
+    let shared = fx.folder.feed().unwrap().clone();
+    // A failed publication fences the feed just before the subscription
+    // checks and registers: it is refused.
+    let s = shared.clone();
+    fault::hook("feed-subscribe", move || s.fence("injected".into()));
+    assert!(matches!(
+        feed.subscribe("f"),
+        Err(FeedError::Failed(Error::Unavailable(_)))
+    ));
+    shared.unfence();
+    // Just after it registered: it is ended, so its follower replays.
+    let s = shared.clone();
+    fault::hook("feed-subscribed", move || s.fence("injected".into()));
+    let sub = feed.subscribe("f").unwrap();
+    assert_eq!(sub.wait(Duration::ZERO), Notice::Resync);
+}

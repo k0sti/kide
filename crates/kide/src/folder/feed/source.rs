@@ -8,7 +8,7 @@ use super::closure::{add_record, walk};
 use super::cursor::Cursor;
 use super::ledger::{Closure, Ledger, View};
 use super::log::{Epoch, Log};
-use super::notify::Subscription;
+use super::notify::{Refused, Subscription};
 use super::page::{
     Header, MAX_PART_BYTES, MAX_PART_EFFECTS, Page, PinId, check_name, header_len, move_len,
     patch_len,
@@ -103,6 +103,10 @@ impl Limits {
         }
         Ok(())
     }
+}
+
+fn behind(why: &str) -> FeedError {
+    Error::Unavailable(format!("the feed is behind HEAD: {why}")).into()
 }
 
 /// Why records after a cursor cannot be served: bootstrap from a snapshot.
@@ -332,20 +336,23 @@ impl Feed {
     }
 
     /// Hints of new records; subscribe before replaying from a cursor.
+    /// Refused while the feed is fenced; a fence after it ends it (§5.9).
     pub fn subscribe(&self, peer: &str) -> FeedResult<Subscription> {
-        self.serving()?;
+        super::fault::at("feed-subscribe")?;
         let l = &self.limits;
         let caps = (l.subscribers, l.subscribers_per_peer);
-        let s = self.shared.subscribers().subscribe(peer, l.notices, caps);
-        s.ok_or_else(|| FeedError::Busy("subscriptions".into()))
+        let s = match self.shared.subscribers().subscribe(peer, l.notices, caps) {
+            Ok(s) => s,
+            Err(Refused::Behind(why)) => return Err(behind(&why)),
+            Err(Refused::Full) => return Err(FeedError::Busy("subscriptions".into())),
+        };
+        super::fault::at("feed-subscribed")?;
+        Ok(s)
     }
 
     /// `Unavailable` while the log may be behind `HEAD` (§5.9).
     fn serving(&self) -> FeedResult<()> {
-        match self.shared.behind() {
-            Some(why) => Err(Error::Unavailable(format!("the feed is behind HEAD: {why}")).into()),
-            None => Ok(()),
-        }
+        self.shared.behind().map_or(Ok(()), |why| Err(behind(&why)))
     }
 
     /// Pins the generation `select` picks under the log, its view captured
