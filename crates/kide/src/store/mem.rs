@@ -45,6 +45,12 @@ impl ObjectStore for MemStore {
         });
         Ok(Some((view, bytes)))
     }
+    fn size(&self, id: &Hash) -> Result<u64> {
+        let map = self.map();
+        map.get(id)
+            .map(|b| b.len() as u64)
+            .ok_or(Error::NotFound(*id))
+    }
     fn has(&self, id: &Hash) -> Result<bool> {
         Ok(self.map().contains_key(id))
     }

@@ -2,7 +2,11 @@
 //! between two roots, once, in path order, with the version it had before;
 //! and the moves its records witness, verified against both roots.
 
-use crate::error::{Result, invalid};
+use super::bounded::Bounded;
+use super::ledger::Closure;
+use super::page::patch_len;
+use super::source::{FeedError, FeedResult};
+use crate::error::{Error, Result};
 use crate::folder::compare::compare_at_most;
 use crate::format::change::Change;
 use crate::format::manifest::{Kind, PathEntry};
@@ -56,16 +60,19 @@ pub struct Commit {
     pub moves: Vec<(WitnessedMove, Option<Hash>)>,
 }
 
-/// The commit from `prior` (`None`: no entries) to `resulting`, or `None`
-/// if more than `max` paths differ.
-pub fn commit(
-    store: &dyn ObjectStore,
+/// The commit from `prior` (`None`: no entries) to `resulting`, each patch
+/// charged to `charge` as it is made; `TooLarge` if more than `max` paths
+/// differ.
+pub(super) fn commit(
+    store: &Bounded,
     prior: Option<&Hash>,
     resulting: &Hash,
     max: usize,
-) -> Result<Option<Commit>> {
-    let Some(differ) = compare_at_most(store, prior, resulting, max)? else {
-        return Ok(None);
+    charge: &mut Closure,
+) -> FeedResult<Commit> {
+    let fail = |e| store.error(e);
+    let Some(differ) = compare_at_most(store, prior, resulting, max).map_err(fail)? else {
+        return Err(FeedError::TooLarge(format!("more than {max} patches")));
     };
     let mut c = Commit {
         patches: Vec::with_capacity(differ.len()),
@@ -74,34 +81,35 @@ pub fn commit(
     let mut records = HashMap::new();
     for d in differ {
         let before = d.local.as_ref().map(|e| e.version);
-        let Some(entry) = d.remote else {
-            let Some(prior) = before else {
-                return invalid(format!("{} differs but is in neither root", d.path));
-            };
-            c.patches.push(Patch::Remove {
-                path: d.path,
-                prior,
-            });
-            continue;
+        let p = match d.remote {
+            None => {
+                let Some(prior) = before else {
+                    let why = format!("{} differs but is in neither root", d.path);
+                    return Err(Error::Invalid(why).into());
+                };
+                Patch::Remove {
+                    path: d.path,
+                    prior,
+                }
+            }
+            Some(entry) => {
+                let record = load::record(store, &entry.version).map_err(fail)?;
+                let live = Kind::of(&record).map_err(fail)?.is_some();
+                records.insert(entry.version, record);
+                let prior = before;
+                match live {
+                    true => Patch::Upsert { entry, prior },
+                    false => Patch::Tombstone { entry, prior },
+                }
+            }
         };
-        let record = load::record(store, &entry.version)?;
-        let live = Kind::of(&record)?.is_some();
-        records.insert(entry.version, record);
-        c.patches.push(match live {
-            true => Patch::Upsert {
-                entry,
-                prior: before,
-            },
-            false => Patch::Tombstone {
-                entry,
-                prior: before,
-            },
-        });
+        charge.charge(patch_len(&p) as u64)?;
+        c.patches.push(p);
     }
     if prior.is_some() {
-        c.moves = witness_moves(store, &c.patches, &records)?;
+        c.moves = witness_moves(store, &c.patches, &records).map_err(fail)?;
     }
-    Ok(Some(c))
+    Ok(c)
 }
 
 /// Finds the moves the records prove. Each needs: the upsert's record

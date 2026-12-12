@@ -1,6 +1,7 @@
 use super::*;
 use crate::change::Rescan;
 use crate::conformance::TempDir;
+use crate::folder::feed::page::patch_len as page_patch_len;
 use crate::folder::feed::patch::{Patch, WitnessedMove};
 use crate::folder::feed::{Notice, fault};
 use crate::folder::gc::gc;
@@ -40,6 +41,7 @@ fn limits() -> Limits {
         part_effects: 2,
         part_bytes: MIN_PART_BYTES,
         object_bytes: 1 << 20,
+        read_bytes: 1 << 30,
         ttl_ms: 1000,
         subscribers: 2,
         subscribers_per_peer: 2,
@@ -648,4 +650,190 @@ fn a_move_onto_old_history_is_witnessed_by_its_join_alone() {
     ));
     replica.take(&feed, *page);
     assert_eq!(replica.0, fx.manifest());
+}
+
+/// A store that records the largest object read and the bytes read, in
+/// itself and in every view of it.
+struct Recording(Arc<dyn ObjectStore>, Arc<Mutex<(u64, u64)>>);
+
+impl ObjectStore for Recording {
+    fn read_view_within(
+        &self,
+        max: u64,
+    ) -> crate::error::Result<Option<(Arc<dyn ObjectStore>, u64)>> {
+        let view = self.0.read_view_within(max)?;
+        Ok(view.map(|(v, n)| {
+            (
+                Arc::new(Recording(v, self.1.clone())) as Arc<dyn ObjectStore>,
+                n,
+            )
+        }))
+    }
+    fn has(&self, id: &Hash) -> crate::error::Result<bool> {
+        self.0.has(id)
+    }
+    fn size(&self, id: &Hash) -> crate::error::Result<u64> {
+        self.0.size(id)
+    }
+    fn get(&self, id: &Hash) -> crate::error::Result<Vec<u8>> {
+        let b = self.0.get(id)?;
+        let mut r = self.1.lock().unwrap();
+        r.0 = r.0.max(b.len() as u64);
+        r.1 += b.len() as u64;
+        Ok(b)
+    }
+    fn put(&self, b: &[u8]) -> crate::error::Result<Hash> {
+        self.0.put(b)
+    }
+    fn put_known(&self, id: &Hash, b: &[u8]) -> crate::error::Result<()> {
+        self.0.put_known(id, b)
+    }
+    fn remove(&self, id: &Hash) -> crate::error::Result<()> {
+        self.0.remove(id)
+    }
+    fn ids(&self) -> crate::error::Result<Vec<Hash>> {
+        self.0.ids()
+    }
+}
+
+#[test]
+fn acquisition_reads_nothing_beyond_its_bounds() {
+    let mut fx = Fx::new();
+    fx.write("big", &vec![7; 200_000]);
+    for i in 0..300 {
+        fs::write(fx.tmp.path().join(format!("f{i:03}")), format!("{i}")).unwrap();
+    }
+    fx.scan();
+    let seen = Arc::new(Mutex::new((0, 0)));
+    fx.folder.store = Arc::new(Recording(fx.folder.store.clone(), seen.clone()));
+    let refused = |l: Limits| {
+        *seen.lock().unwrap() = (0, 0);
+        let feed = fx.feed(l);
+        let r = feed.snapshot("f");
+        assert!(matches!(r, Err(FeedError::TooLarge(_))), "{r:?}");
+        assert_eq!(feed.charged(), (0, 0, 0), "nothing kept");
+        *seen.lock().unwrap()
+    };
+    let (largest, _) = refused(Limits {
+        object_bytes: 200,
+        ..limits()
+    });
+    assert!(largest <= 200, "read an object of {largest} bytes");
+    let (_, read) = refused(Limits {
+        read_bytes: 5000,
+        ..limits()
+    });
+    assert!(read <= 5000, "read {read} bytes");
+    let (_, read) = refused(Limits {
+        pin_bytes: 5000,
+        ..limits()
+    });
+    assert!(read <= 5000, "read {read} bytes");
+    refused(Limits {
+        commit_parts: 3,
+        part_effects: 1,
+        ..limits()
+    });
+    let feed = fx.feed(Limits {
+        commit_parts: 151,
+        ..limits()
+    });
+    let page = feed.snapshot("f").unwrap();
+    assert_eq!(page.header.parts, 151);
+}
+
+#[test]
+fn a_move_that_cannot_share_a_page_with_its_destination_is_left_out() {
+    let mut fx = Fx::new();
+    fx.write("a.md", b"x");
+    let feed = fx.feed(Limits {
+        part_effects: 1,
+        ..limits()
+    });
+    let mut replica = Replica::default();
+    let cursor = replica.take(&feed, feed.snapshot("f").unwrap());
+    move_path(&mut fx.folder, &fx.ws, "a.md", "b.md").unwrap();
+    let Changes::Commit(page) = feed.changes("f", &cursor).unwrap() else {
+        panic!()
+    };
+    assert_eq!(page.header.parts, 2);
+    let second = feed.part("f", &page.header.pin, 1).unwrap();
+    assert!(page.moves.is_empty() && second.moves.is_empty());
+    replica.take(&feed, *page);
+    assert_eq!(replica.0, fx.manifest());
+}
+
+#[test]
+fn page_frames_are_bounded_before_they_are_read() {
+    let mut fx = Fx::new();
+    for i in 0..3 {
+        fx.write(&format!("{i}"), b"x");
+    }
+    let feed = fx.feed(Limits {
+        part_effects: 3,
+        ..limits()
+    });
+    let page = feed.snapshot("f").unwrap();
+    let bytes = page.encode();
+    assert_eq!(Page::decode_within(&bytes, bytes.len(), 3).unwrap(), page);
+    assert!(Page::decode_within(&bytes, bytes.len() - 1, 3).is_err());
+    assert!(Page::decode_within(&bytes, bytes.len(), 2).is_err());
+    assert!(Page::decode(&vec![0; MAX_PART_BYTES + 1]).is_err());
+    // A count past the ceiling is refused before anything is read.
+    let at = bytes.len() - 4 - page.patches.iter().map(page_patch_len).sum::<usize>() - 4;
+    let mut many = bytes.clone();
+    many[at..at + 4].copy_from_slice(&(MAX_PART_EFFECTS as u32 + 1).to_le_bytes());
+    assert!(matches!(Page::decode(&many), Err(Error::Invalid(m)) if m.contains("patches")));
+    let mut empty = page.clone();
+    empty.header.parts = 2;
+    empty.patches.clear();
+    assert!(
+        Page::decode(&empty.encode()).is_err(),
+        "an empty page of two"
+    );
+}
+
+#[test]
+fn a_pin_expiring_while_a_page_is_made_is_never_served() {
+    let mut fx = Fx::new();
+    for i in 0..3 {
+        fx.write(&format!("{i}"), b"x");
+    }
+    let feed = fx.feed(limits());
+    let now = fx.now.clone();
+    fault::hook("feed-pin", move || {
+        now.fetch_add(1000, Ordering::SeqCst);
+    });
+    assert!(matches!(feed.snapshot("f"), Err(FeedError::Expired)));
+    assert_eq!(feed.charged(), (0, 0, 0));
+    let page = feed.snapshot("f").unwrap();
+    let now = fx.now.clone();
+    fault::hook("feed-page", move || {
+        now.fetch_add(1000, Ordering::SeqCst);
+    });
+    assert!(matches!(
+        feed.part("f", &page.header.pin, 1),
+        Err(FeedError::Expired)
+    ));
+}
+
+#[test]
+fn a_pinned_view_is_charged_what_it_holds_through_later_writes() {
+    let mut fx = Fx::new();
+    fx.write("a.bin", b"old content");
+    let feed = fx.feed(limits());
+    let snap = feed.snapshot("f").unwrap();
+    let (_, backing, _) = feed.charged();
+    let held: u64 = fs::read_dir(fx.tmp.path().join(".kide/objects"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".seg"))
+        .map(|e| e.metadata().unwrap().len())
+        .sum();
+    assert_eq!(backing, held, "every segment, whole");
+    fx.write("a.bin", &vec![1; 100_000]);
+    gc(&fx.folder, now_secs() + 31 * DAY).unwrap();
+    assert_eq!(feed.charged().1, backing);
+    let root = content(&feed, &snap);
+    assert!(feed.object("f", &snap.header.pin, &root).is_ok());
 }

@@ -442,3 +442,20 @@ fn clear_empties_the_store() {
     let id = s.put(b"again").unwrap();
     assert_eq!(s.get(&id).unwrap(), b"again");
 }
+
+#[test]
+fn a_captured_segment_never_grows() {
+    let tmp = TempDir::new("pack-seal");
+    let s = open(tmp.path(), 1 << 20);
+    s.put(&[1; 300]).unwrap();
+    let (view, bytes) = s.read_view_within(u64::MAX).unwrap().unwrap();
+    let len = |n| fs::metadata(tmp.path().join(seg_name(n))).unwrap().len();
+    assert_eq!(len(1), bytes);
+    for i in 0..10u8 {
+        s.put(&[i + 2; 300]).unwrap();
+    }
+    s.compact().unwrap();
+    assert_eq!(len(1), bytes, "appends went to a new segment");
+    assert!(tmp.path().join(seg_name(2)).exists());
+    object_store_read(&*view, &[vec![1; 300]]);
+}

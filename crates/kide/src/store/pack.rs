@@ -48,6 +48,9 @@ struct State {
     dir_dirty: bool,
     /// The point last recorded in `synced`: newest segment and its length.
     synced: (u32, u64),
+    /// Segments up to this one may be held by a read view at the size it
+    /// was charged: nothing more is appended to them.
+    sealed: u32,
 }
 
 impl State {
@@ -270,6 +273,7 @@ impl PackStore {
     fn segment_for(&self, st: &mut State, size: u64) -> Result<u32> {
         let newest = st.segs.iter().next_back();
         if let Some((n, s)) = newest
+            && *n > st.sealed
             && (s.size == 0 || s.size + size <= self.max)
         {
             return Ok(*n);
@@ -437,7 +441,7 @@ fn check_tail(dir: &Path, st: &mut State, point: (u32, u64)) -> Result<(Vec<u8>,
 
 impl ObjectStore for PackStore {
     fn read_view_within(&self, max: u64) -> Result<Option<(Arc<dyn ObjectStore>, u64)>> {
-        let st = self.state();
+        let mut st = self.state();
         let used: BTreeSet<_> = st.present.values().map(|loc| loc.seg).collect();
         // The view keeps every used segment file open whole.
         let held = st.segs.iter().filter(|(n, _)| used.contains(n));
@@ -445,6 +449,9 @@ impl ObjectStore for PackStore {
         if bytes > max {
             return Ok(None);
         }
+        // The view holds these files open at the length measured: later
+        // writes go to a new segment.
+        st.sealed = st.sealed.max(used.last().copied().unwrap_or(0));
         let present = st.present.clone();
         let segs = st
             .segs
@@ -495,6 +502,12 @@ impl ObjectStore for PackStore {
 
     fn has(&self, id: &Hash) -> Result<bool> {
         Ok(self.state().present.contains_key(id))
+    }
+
+    fn size(&self, id: &Hash) -> Result<u64> {
+        let st = self.state();
+        let loc = st.present.get(id).ok_or(Error::NotFound(*id))?;
+        Ok(loc.len as u64)
     }
 
     fn get(&self, id: &Hash) -> Result<Vec<u8>> {

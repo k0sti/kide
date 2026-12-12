@@ -79,7 +79,14 @@ fn bounded_views(s: &dyn ObjectStore) {
         s.put(o).unwrap();
     }
     s.sync().unwrap();
+    for o in &objects {
+        assert_eq!(s.size(&h(o)).unwrap(), o.len() as u64);
+    }
+    assert!(matches!(s.size(&h(b"absent")), Err(Error::NotFound(_))));
     let (view, bytes) = s.read_view_within(u64::MAX).unwrap().unwrap();
+    for o in &objects {
+        assert_eq!(view.size(&h(o)).unwrap(), o.len() as u64);
+    }
     let content: u64 = objects.iter().map(|o| o.len() as u64).sum();
     assert!(bytes >= content, "{bytes} < {content}");
     object_store_read(&*view, &objects);
@@ -87,6 +94,15 @@ fn bounded_views(s: &dyn ObjectStore) {
     let (again, exact) = s.read_view_within(bytes).unwrap().unwrap();
     assert_eq!(exact, bytes, "the same generation, the same figure");
     object_store_read(&*again, &objects);
+    // Writes after a capture never grow what the view was charged.
+    for i in 0..50u32 {
+        s.put(&i.to_le_bytes().repeat(40)).unwrap();
+    }
+    s.sync().unwrap();
+    let (_, later) = s.read_view_within(u64::MAX).unwrap().unwrap();
+    assert!(later > bytes);
+    let (_, still) = again.read_view_within(u64::MAX).unwrap().unwrap();
+    assert_eq!(still, bytes, "the view's backing did not grow");
     let (nested, n) = view.read_view_within(u64::MAX).unwrap().unwrap();
     assert!(n >= content);
     assert!(view.read_view_within(n - 1).unwrap().is_none());

@@ -33,13 +33,13 @@ impl Cursor {
 
     /// `Invalid` unless `text` is a cursor `encode` made.
     pub fn decode(text: &str) -> Result<Cursor> {
-        let parts: Vec<&str> = text.split('.').collect();
-        let [VERSION, s, v, e, seq, root] = parts[..] else {
-            return invalid("not a feed cursor");
-        };
         if text.len() > MAX {
             return invalid("feed cursor too long");
         }
+        let parts: Vec<&str> = text.splitn(7, '.').collect();
+        let [VERSION, s, v, e, seq, root] = parts[..] else {
+            return invalid("not a feed cursor");
+        };
         let utf8 = |h: &str| String::from_utf8(from_hex(h)?).or_else(|_| invalid("cursor name"));
         let Ok(epoch) = from_hex(e)?.try_into() else {
             return invalid("cursor epoch");

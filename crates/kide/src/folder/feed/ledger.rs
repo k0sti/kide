@@ -27,9 +27,14 @@ struct State {
     views: usize,
 }
 
+/// What a closure's bookkeeping costs per object, charged to its pin
+/// whether or not another pin holds the object too.
+const ID_COST: u64 = 96;
+
 /// A captured view of the store, charged until its last owner drops it.
+/// Only `drop` takes the store out, before releasing the charge.
 pub(super) struct View {
-    pub store: Arc<dyn ObjectStore>,
+    store: Option<Arc<dyn ObjectStore>>,
     ledger: Arc<Ledger>,
     bytes: u64,
 }
@@ -79,7 +84,7 @@ impl Ledger {
         st.views += 1;
         drop(st);
         Ok(Some(Arc::new(View {
-            store: view,
+            store: Some(view),
             ledger: self.clone(),
             bytes,
         })))
@@ -102,8 +107,20 @@ impl Ledger {
     }
 }
 
+impl View {
+    pub fn store(&self) -> &dyn ObjectStore {
+        // Present until `drop`.
+        self.store
+            .as_deref()
+            .expect("a view's store until it is dropped")
+    }
+}
+
 impl Drop for View {
     fn drop(&mut self) {
+        // The backing goes first: the bytes are free before they are
+        // offered to another capture.
+        drop(self.store.take());
         let mut st = self.ledger.lock();
         st.segment_bytes -= self.bytes;
         st.views -= 1;
@@ -111,8 +128,9 @@ impl Drop for View {
 }
 
 impl Closure {
-    /// Adds an object of `bytes`, charged unless another closure holds it.
-    /// `TooLarge` if this pin alone passes a cap, `Busy` if all pins do.
+    /// Adds an object of `bytes`, charged unless another closure holds
+    /// it, and its bookkeeping. `TooLarge` if this pin alone passes a cap,
+    /// `Busy` if all pins do.
     pub fn add(&mut self, id: Hash, bytes: u64) -> FeedResult<()> {
         if self.ids.contains_key(&id) {
             return Ok(());
@@ -121,17 +139,15 @@ impl Closure {
             return too_large(format!("more than {} objects", self.ledger.closure_ids));
         }
         let mut st = self.ledger.lock();
-        match st.held.get_mut(&id) {
-            Some(h) => h.1 += 1,
-            None => {
-                self.fits(&st, bytes)?;
-                st.pin_bytes += bytes;
-                st.held.insert(id, (bytes, 1));
-            }
-        }
+        let shared = st.held.contains_key(&id);
+        let new = if shared { ID_COST } else { ID_COST + bytes };
+        self.fits(&st, new)?;
+        st.pin_bytes += new;
+        st.held.entry(id).or_insert((bytes, 0)).1 += 1;
         drop(st);
         self.ids.insert(id, bytes);
-        self.total += bytes;
+        self.meta += ID_COST;
+        self.total += ID_COST + bytes;
         Ok(())
     }
 

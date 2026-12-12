@@ -288,6 +288,11 @@ impl ObjectStore for OpfsStore {
             .collect::<Result<_>>()?;
         Ok(Some((Arc::new(ReadView(objects)), bytes)))
     }
+    fn size(&self, id: &Hash) -> Result<u64> {
+        let s = self.state();
+        let loc = s.present.get(id).ok_or(Error::NotFound(*id))?;
+        Ok(loc.len as u64)
+    }
     fn has(&self, id: &Hash) -> Result<bool> {
         Ok(self.state().present.contains_key(id))
     }
@@ -340,6 +345,10 @@ impl ObjectStore for ReadView {
             return Ok(None);
         }
         Ok(Some((Arc::new(Self(self.0.clone())), bytes)))
+    }
+    fn size(&self, id: &Hash) -> Result<u64> {
+        let b = self.0.get(id).ok_or(Error::NotFound(*id))?;
+        Ok(b.len() as u64)
     }
     fn has(&self, id: &Hash) -> Result<bool> {
         Ok(self.0.contains_key(id))

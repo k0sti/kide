@@ -3,12 +3,16 @@
 //! Read-only: nothing here writes the folder.
 
 use super::Shared;
+use super::bounded::Bounded;
 use super::closure::{add_record, walk};
 use super::cursor::Cursor;
 use super::ledger::{Closure, Ledger, View};
 use super::log::{Epoch, Log};
 use super::notify::Subscription;
-use super::page::{Header, Page, PinId, check_name, header_len, move_len, patch_len};
+use super::page::{
+    Header, MAX_PART_BYTES, MAX_PART_EFFECTS, Page, PinId, check_name, header_len, move_len,
+    patch_len,
+};
 use super::patch::{Patch, WitnessedMove, commit};
 use crate::error::{Error, Result, invalid};
 use crate::folder::Folder;
@@ -21,9 +25,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 /// Milliseconds on the embedding application's clock.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-/// The contract's ceilings on a page and on a subscriber's notices.
-pub const MAX_PART_EFFECTS: usize = 256;
-pub const MAX_PART_BYTES: usize = 1 << 20;
+/// The contract's ceiling on a subscriber's notices.
 pub const MAX_NOTICES: usize = 128;
 /// A page must hold its header and any one patch with its move.
 const MIN_PART_BYTES: usize = 16 << 10;
@@ -50,8 +52,10 @@ pub struct Limits {
     /// Per page: at most 256 patches and moves, and 1 MiB encoded.
     pub part_effects: usize,
     pub part_bytes: usize,
-    /// The largest object served or walked.
+    /// The largest object served or read; the bytes one acquisition may
+    /// read, diffing and walking its generation.
     pub object_bytes: u64,
+    pub read_bytes: u64,
     /// A pin's lifetime from its acquisition; it is never renewed.
     pub ttl_ms: u64,
     /// Open subscriptions, in all and per peer, and notices each may hold
@@ -81,6 +85,7 @@ impl Limits {
             self.pin_bytes,
             self.segment_bytes,
             self.object_bytes,
+            self.read_bytes,
             self.ttl_ms,
         ];
         if counts.contains(&0) || bytes.contains(&0) {
@@ -265,31 +270,44 @@ impl Feed {
         Ok(page.map_or(Changes::UpToDate, |p| Changes::Commit(Box::new(p))))
     }
 
-    /// Page `n` of a pin.
+    /// Page `n` of a pin. Expiry is checked again once it is copied.
     pub fn part(&self, peer: &str, pin: &PinId, n: u32) -> FeedResult<Page> {
-        let mut pins = self.live_pins();
-        let p = owned(&mut pins, peer, pin)?;
-        let Some(page) = p.pages.get(n as usize) else {
-            return Err(Error::Invalid(format!("no part {n}")).into());
+        let page = {
+            let mut pins = self.live_pins();
+            let p = owned(&mut pins, peer, pin)?;
+            let Some(page) = p.pages.get(n as usize) else {
+                return Err(Error::Invalid(format!("no part {n}")).into());
+            };
+            page.clone()
         };
-        Ok(page.clone())
+        super::fault::at("feed-page")?;
+        owned(&mut self.live_pins(), peer, pin)?;
+        Ok(page)
     }
 
-    /// An object of the pin's closure, its hash checked. Expiry is checked
-    /// again once it is read.
+    /// An object of the pin's closure, its stored size checked against the
+    /// one admitted and its hash against its id. Expiry is checked again
+    /// once it is read.
     pub fn object(&self, peer: &str, pin: &PinId, id: &Hash) -> FeedResult<Vec<u8>> {
         let (view, closure) = {
             let mut pins = self.live_pins();
             let p = owned(&mut pins, peer, pin)?;
             (p.view.clone(), p.closure.clone())
         };
-        let Some(&size) = closure.ids.get(id) else {
+        let Some(&admitted) = closure.ids.get(id) else {
             return Err(FeedError::NotInPin);
         };
+        let size = view.store().size(id)?;
+        if size != admitted {
+            return Err(Error::Corrupt(*id).into());
+        }
         if size > self.limits.object_bytes {
             return Err(FeedError::TooLarge(format!("object of {size} bytes")));
         }
-        let bytes = view.store.get(id)?;
+        let bytes = view.store().get(id)?;
+        if bytes.len() as u64 != size {
+            return Err(Error::Corrupt(*id).into());
+        }
         super::fault::at("feed-object")?;
         owned(&mut self.live_pins(), peer, pin)?;
         Ok(bytes)
@@ -333,16 +351,20 @@ impl Feed {
         let view = self.view(seq, log.last().map_or(seq, |l| l.0))?;
         drop(log);
         let l = &self.limits;
-        let max = l.commit_effects;
-        let Some(c) = commit(&*view.store, prior.as_ref(), &resulting, max)? else {
-            return Err(FeedError::TooLarge(format!("more than {max} patches")));
-        };
+        let store = Bounded::new(view.store(), l.object_bytes, l.read_bytes);
         let mut closure = self.ledger.closure();
-        walk(&*view.store, &resulting, &mut closure, l.object_bytes)?;
+        walk(&store, &resulting, &mut closure, l.closure_ids)?;
+        let c = commit(
+            &store,
+            prior.as_ref(),
+            &resulting,
+            l.commit_effects,
+            &mut closure,
+        )?;
         let mut moves = HashMap::new();
         for (m, witness) in c.moves {
             if let Some(w) = witness {
-                match add_record(&*view.store, &w, &mut closure, l.object_bytes) {
+                match add_record(&store, &w, &mut closure) {
                     Ok(()) => {}
                     // A witness that does not fit leaves plain patches.
                     Err(FeedError::Busy(_) | FeedError::TooLarge(_)) => continue,
@@ -360,6 +382,7 @@ impl Feed {
             seq,
             root: resulting,
         };
+        let expires_ms = (self.clock)().saturating_add(l.ttl_ms);
         let header = Header {
             source: self.source.clone(),
             volume: self.volume.clone(),
@@ -370,11 +393,9 @@ impl Feed {
             cursor: cursor.encode(),
             parts: 0,
             pin: id,
-            expires_ms: (self.clock)().saturating_add(l.ttl_ms),
+            expires_ms,
         };
-        let pages = self.split(header, c.patches, moves)?;
-        let meta = pages.iter().map(|p| p.encode().len() as u64).sum();
-        closure.charge(meta)?;
+        let pages = self.split(header, c.patches, moves, &mut closure)?;
         let first = pages[0].clone();
         let pin = Pin {
             peer: peer.into(),
@@ -382,7 +403,11 @@ impl Feed {
             closure: Arc::new(closure),
             pages,
         };
+        super::fault::at("feed-pin")?;
         let mut pins = self.admit(peer)?;
+        if (self.clock)() >= expires_ms {
+            return Err(FeedError::Expired);
+        }
         pins.insert(id, pin);
         Ok(Some(first))
     }
@@ -431,61 +456,70 @@ impl Feed {
     }
 
     /// Splits a commit into pages of at most `part_effects` patches and
-    /// moves and `part_bytes` encoded; a move goes with its destination.
-    /// At least one page, each with at least one patch unless it is the
-    /// only one.
+    /// moves and `part_bytes` encoded, charging each page's header and moves
+    /// as it is made; a move goes with its destination, or is left out if
+    /// the two cannot share a page. At least one page, each with at least
+    /// one patch unless it is the only one.
     fn split(
         &self,
         mut header: Header,
         patches: Vec<Patch>,
         mut moves: HashMap<String, WitnessedMove>,
+        charge: &mut Closure,
     ) -> FeedResult<Vec<Page>> {
         let l = &self.limits;
         let fixed = header_len(&header);
-        let mut parts: Vec<(Vec<Patch>, Vec<WitnessedMove>, usize)> = vec![(vec![], vec![], fixed)];
+        let page = |header: &Header, part| Page {
+            header: header.clone(),
+            part,
+            patches: Vec::new(),
+            moves: Vec::new(),
+        };
+        charge.charge(fixed as u64)?;
+        let (mut pages, mut bytes) = (vec![page(&header, 0)], fixed);
         for p in patches {
-            let m = moves.remove(p.path());
-            let (bytes, count) = (
-                patch_len(&p) + m.as_ref().map_or(0, move_len),
-                1 + m.is_some() as usize,
-            );
-            if fixed + bytes > l.part_bytes {
+            let own = patch_len(&p);
+            if fixed + own > l.part_bytes {
                 return Err(FeedError::TooLarge(format!(
                     "patch of {} for one page",
                     p.path()
                 )));
             }
-            // The last part exists: it was made above or below.
-            let full = parts.last().is_some_and(|(ps, ms, b)| {
-                !ps.is_empty()
-                    && (ps.len() + ms.len() + count > l.part_effects || b + bytes > l.part_bytes)
-            });
-            if full {
-                parts.push((vec![], vec![], fixed));
+            let m = moves
+                .remove(p.path())
+                .filter(|m| l.part_effects >= 2 && fixed + own + move_len(m) <= l.part_bytes);
+            let add = own + m.as_ref().map_or(0, move_len);
+            let count = 1 + m.is_some() as usize;
+            // There is always a last page: it was made above or below.
+            let Some(last) = pages.last() else { break };
+            let used = last.patches.len() + last.moves.len();
+            if !last.patches.is_empty()
+                && (used + count > l.part_effects || bytes + add > l.part_bytes)
+            {
+                if pages.len() == l.commit_parts {
+                    return Err(FeedError::TooLarge(format!(
+                        "more than {} pages",
+                        l.commit_parts
+                    )));
+                }
+                charge.charge(fixed as u64)?;
+                pages.push(page(&header, pages.len() as u32));
+                bytes = fixed;
             }
-            if let Some(last) = parts.last_mut() {
-                last.0.push(p);
-                last.1.extend(m);
-                last.2 += bytes;
+            if let Some(m) = &m {
+                charge.charge(move_len(m) as u64)?;
             }
+            if let Some(last) = pages.last_mut() {
+                last.patches.push(p);
+                last.moves.extend(m);
+            }
+            bytes += add;
         }
-        if parts.len() > l.commit_parts {
-            return Err(FeedError::TooLarge(format!(
-                "more than {} pages",
-                l.commit_parts
-            )));
+        header.parts = pages.len() as u32;
+        for p in &mut pages {
+            p.header.parts = header.parts;
         }
-        header.parts = parts.len() as u32;
-        let pages = parts
-            .into_iter()
-            .enumerate()
-            .map(|(i, (patches, moves, _))| Page {
-                header: header.clone(),
-                part: i as u32,
-                patches,
-                moves,
-            });
-        Ok(pages.collect())
+        Ok(pages)
     }
 
     /// The pins, without those expired.

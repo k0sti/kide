@@ -13,6 +13,10 @@ use crate::hash::Hash;
 /// The version of the page frame and of the `k1` cursor.
 pub const FEED_VERSION: u32 = 1;
 
+/// The ceilings on any page: encoded bytes, and patches and moves.
+pub const MAX_PART_BYTES: usize = 1 << 20;
+pub const MAX_PART_EFFECTS: usize = 256;
+
 /// A pin's opaque handle; it names one immutable generation for one peer.
 pub type PinId = [u8; 16];
 
@@ -142,6 +146,16 @@ impl Page {
     /// A page `encode` made: `Incompatible` for another frame version or
     /// folder format, `Invalid` for anything else that breaks a rule.
     pub fn decode(b: &[u8]) -> Result<Page> {
+        Page::decode_within(b, MAX_PART_BYTES, MAX_PART_EFFECTS)
+    }
+
+    /// `decode`, refusing more than `bytes` or more than `effects` patches
+    /// and moves before reading any.
+    pub fn decode_within(b: &[u8], bytes: usize, effects: usize) -> Result<Page> {
+        let (bytes, effects) = (bytes.min(MAX_PART_BYTES), effects.min(MAX_PART_EFFECTS));
+        if b.len() > bytes {
+            return invalid(format!("a feed page of {} bytes", b.len()));
+        }
         let mut r = Reader(b);
         let (version, format) = (r.u32()?, u16::from_le_bytes(r.array()?));
         if version != FEED_VERSION || format != FORMAT {
@@ -162,8 +176,12 @@ impl Page {
             expires_ms: r.u64()?,
         };
         let part = r.u32()?;
-        let mut patches = Vec::new();
-        for _ in 0..r.u32()? {
+        let n = r.u32()? as usize;
+        if n > effects {
+            return invalid(format!("{n} patches on a feed page"));
+        }
+        let mut patches = Vec::with_capacity(n);
+        for _ in 0..n {
             patches.push(match r.array::<1>()?[0] {
                 tag @ (0 | 1) => {
                     let entry = PathEntry {
@@ -185,8 +203,12 @@ impl Page {
                 t => return invalid(format!("feed patch tag {t}")),
             });
         }
-        let mut moves = Vec::new();
-        for _ in 0..r.u32()? {
+        let m = r.u32()? as usize;
+        if n + m > effects {
+            return invalid(format!("{m} moves on a feed page of {n} patches"));
+        }
+        let mut moves = Vec::with_capacity(m);
+        for _ in 0..m {
             moves.push(WitnessedMove {
                 from: r.str()?,
                 to: r.str()?,
@@ -219,6 +241,9 @@ impl Page {
         }
         if self.part >= h.parts {
             return invalid(format!("feed page {} of {}", self.part, h.parts));
+        }
+        if h.parts > 1 && self.patches.is_empty() {
+            return invalid("an empty page of several");
         }
         let snapshot = h.prior.is_none();
         let mut last: Option<&str> = None;
