@@ -171,6 +171,9 @@ mod tests {
         fn has(&self, id: &Hash) -> Result<bool> {
             self.0.has(id)
         }
+        fn size(&self, id: &Hash) -> Result<u64> {
+            self.0.size(id)
+        }
         fn get(&self, id: &Hash) -> Result<Vec<u8>> {
             self.1.lock().unwrap().push(*id);
             self.0.get(id)

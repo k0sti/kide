@@ -39,11 +39,11 @@ pub trait ObjectStore: Send + Sync {
     /// The object's bytes. `NotFound` if absent; `Corrupt` if the stored bytes
     /// do not hash to `id`; `Io` if the store cannot be read.
     fn get(&self, id: &Hash) -> Result<Vec<u8>>;
-    /// The length of the object's bytes, without reading them: `NotFound`
-    /// if absent. Its bytes are checked only when read.
-    fn size(&self, id: &Hash) -> Result<u64> {
-        self.get(id).map(|b| b.len() as u64)
-    }
+    /// The length of the object's bytes, from what the store knows of it
+    /// (an index, a map), never by reading or copying its bytes: a push
+    /// bounds its reads by it (§4.3). `NotFound` if absent. Its bytes are
+    /// checked only when read.
+    fn size(&self, id: &Hash) -> Result<u64>;
     /// Stores `bytes` and returns `H(bytes)`. Storing the same bytes again
     /// changes nothing. `Invalid` for a read-only store.
     fn put(&self, bytes: &[u8]) -> Result<Hash>;

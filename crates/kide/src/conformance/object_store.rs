@@ -323,6 +323,12 @@ mod tests {
         fn has(&self, id: &Hash) -> Result<bool> {
             Ok(self.map.lock().unwrap().contains_key(id))
         }
+        fn size(&self, id: &Hash) -> Result<u64> {
+            let map = self.map.lock().unwrap();
+            map.get(id)
+                .map(|b| b.len() as u64)
+                .ok_or(Error::NotFound(*id))
+        }
         fn get(&self, id: &Hash) -> Result<Vec<u8>> {
             let map = self.map.lock().unwrap();
             map.get(id).cloned().ok_or(Error::NotFound(*id))

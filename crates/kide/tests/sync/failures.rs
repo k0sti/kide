@@ -92,6 +92,9 @@ impl ObjectStore for Damaged {
     fn has(&self, id: &Hash) -> kide::Result<bool> {
         self.0.has(id)
     }
+    fn size(&self, id: &Hash) -> kide::Result<u64> {
+        self.0.size(id)
+    }
     fn get(&self, id: &Hash) -> kide::Result<Vec<u8>> {
         let mut b = self.0.get(id)?;
         if *id == self.1 {
