@@ -6,15 +6,13 @@ use super::bounded::Bounded;
 use super::ledger::Closure;
 use super::page::patch_len;
 use super::source::{FeedError, FeedResult};
-use crate::error::{Error, Result};
-use crate::folder::compare::compare_at_most;
+use crate::error::Error;
+use crate::folder::compare::{Differ, compare_each};
 use crate::format::change::Change;
 use crate::format::manifest::{Kind, PathEntry};
-use crate::format::record::Record;
 use crate::hash::Hash;
-use crate::iface::ObjectStore;
 use crate::load;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 /// What a commit did to one path. `prior` is the path's version in the
 /// prior root; `None` means proven absent there (always, in a snapshot).
@@ -60,9 +58,10 @@ pub struct Commit {
     pub moves: Vec<(WitnessedMove, Option<Hash>)>,
 }
 
-/// The commit from `prior` (`None`: no entries) to `resulting`, each patch
-/// charged to `charge` as it is made; `TooLarge` if more than `max` paths
-/// differ.
+/// The commit from `prior` (`None`: no entries) to `resulting`, streamed
+/// from the diff: each patch charged to `charge` before it is kept, and
+/// what witnessing moves keeps charged to the scratch budget; `TooLarge`
+/// if more than `max` paths differ.
 pub(super) fn commit(
     store: &Bounded,
     prior: Option<&Hash>,
@@ -70,105 +69,123 @@ pub(super) fn commit(
     max: usize,
     charge: &mut Closure,
 ) -> FeedResult<Commit> {
-    let fail = |e| store.error(e);
-    let Some(differ) = compare_at_most(store, prior, resulting, max).map_err(fail)? else {
-        return Err(FeedError::TooLarge(format!("more than {max} patches")));
-    };
-    let mut c = Commit {
-        patches: Vec::with_capacity(differ.len()),
-        moves: Vec::new(),
-    };
-    let mut records = HashMap::new();
-    for d in differ {
-        let before = d.local.as_ref().map(|e| e.version);
-        let p = match d.remote {
-            None => {
-                let Some(prior) = before else {
-                    let why = format!("{} differs but is in neither root", d.path);
-                    return Err(Error::Invalid(why).into());
-                };
-                Patch::Remove {
-                    path: d.path,
-                    prior,
-                }
-            }
-            Some(entry) => {
-                let record = load::record(store, &entry.version).map_err(fail)?;
-                let live = Kind::of(&record).map_err(fail)?.is_some();
-                records.insert(entry.version, record);
-                let prior = before;
-                match live {
-                    true => Patch::Upsert { entry, prior },
-                    false => Patch::Tombstone { entry, prior },
-                }
-            }
-        };
+    let mut w = Witness::default();
+    let mut patches = Vec::new();
+    let mut refused = None;
+    let mut step = |d: Differ| -> FeedResult<()> {
+        if patches.len() == max {
+            return Err(FeedError::TooLarge(format!("more than {max} patches")));
+        }
+        let p = patch(store, d, prior.is_some(), &mut w)?;
         charge.charge(patch_len(&p) as u64)?;
-        c.patches.push(p);
+        patches.push(p);
+        Ok(())
+    };
+    let each = &mut |d| match step(d) {
+        Ok(()) => Ok(true),
+        Err(e) => {
+            refused = Some(e);
+            Ok(false)
+        }
+    };
+    let done = compare_each(store, prior, resulting, each);
+    if let Some(e) = refused {
+        return Err(e);
     }
-    if prior.is_some() {
-        c.moves = witness_moves(store, &c.patches, &records).map_err(fail)?;
-    }
-    Ok(c)
+    done.map_err(|e| store.error(e))?;
+    let moves = w.moves(store)?;
+    Ok(Commit { patches, moves })
 }
 
-/// Finds the moves the records prove. Each needs: the upsert's record
-/// moves a path (exactly, or below a moved directory) to it; that path is
-/// a tombstone in this commit whose record's one parent is the path's prior
-/// version; and the upsert's record's parent is that version, or a join
-/// whose parents include it. Nothing else is read; otherwise no move.
-fn witness_moves(
-    store: &dyn ObjectStore,
-    patches: &[Patch],
-    records: &HashMap<Hash, Record>,
-) -> Result<Vec<(WitnessedMove, Option<Hash>)>> {
-    let tombstones: BTreeMap<&str, (Hash, Option<Hash>)> = patches
-        .iter()
-        .filter_map(|p| match p {
-            Patch::Tombstone { entry, prior } => {
-                Some((entry.path.as_str(), (entry.version, *prior)))
-            }
-            _ => None,
-        })
-        .collect();
-    let (mut used, mut moves) = (HashSet::new(), Vec::new());
-    for p in patches {
-        let Patch::Upsert { entry, .. } = p else {
-            continue;
+/// What witnessing moves needs of the patches, nothing more: each
+/// tombstone whose record has one parent, by path, and each upsert whose
+/// record carries a move.
+#[derive(Default)]
+struct Witness {
+    tombstones: HashMap<String, (Hash, Hash)>,
+    candidates: Vec<(String, Hash, String, Hash)>,
+}
+
+/// The patch of one differing path, noting its lineage in `w`.
+fn patch(store: &Bounded, d: Differ, incremental: bool, w: &mut Witness) -> FeedResult<Patch> {
+    let fail = |e| store.error(e);
+    let before = d.local.as_ref().map(|e| e.version);
+    let Some(entry) = d.remote else {
+        let Some(prior) = before else {
+            return Err(
+                Error::Invalid(format!("{} differs but is in neither root", d.path)).into(),
+            );
         };
-        let record = &records[&entry.version];
-        let Some(Change::Move { from, to }) = Change::decode(&record.change)? else {
-            continue;
-        };
-        let Some(source) = moved_from(&entry.path, &from, &to) else {
-            continue;
-        };
-        let Some(&(tombstone, Some(was))) = tombstones.get(source.as_str()) else {
-            continue;
-        };
-        if records[&tombstone].parents != [was] || used.contains(&source) {
-            continue;
+        return Ok(Patch::Remove {
+            path: d.path,
+            prior,
+        });
+    };
+    let record = load::record(store, &entry.version).map_err(fail)?;
+    let live = Kind::of(&record).map_err(fail)?.is_some();
+    let prior = before;
+    if !incremental {
+        return Ok(match live {
+            true => Patch::Upsert { entry, prior },
+            false => Patch::Tombstone { entry, prior },
+        });
+    }
+    if !live {
+        if let (Some(was), [parent]) = (prior, &record.parents[..])
+            && was == *parent
+        {
+            store.scratch(entry.path.len() as u64 + 64)?;
+            w.tombstones
+                .insert(entry.path.clone(), (entry.version, was));
         }
+        return Ok(Patch::Tombstone { entry, prior });
+    }
+    if let Some(Change::Move { from, to }) = Change::decode(&record.change).map_err(fail)?
+        && let Some(source) = moved_from(&entry.path, &from, &to)
+    {
+        store.scratch((entry.path.len() + source.len()) as u64 + 64)?;
         // An operation record has exactly one parent (Kind::of checked it).
         let parent = record.parents[0];
-        let mut witness = None;
-        if parent != was {
-            let join = load::record(store, &parent)?;
-            if !join.is_merge() || !join.parents.contains(&was) {
+        w.candidates
+            .push((entry.path.clone(), entry.version, source, parent));
+    }
+    Ok(Patch::Upsert { entry, prior })
+}
+
+impl Witness {
+    /// The moves the records prove. Each needs: the upsert's record moves a
+    /// path (exactly, or below a moved directory) to it; that path is a
+    /// tombstone in this commit whose record's one parent is the path's
+    /// prior version; and the upsert's record's parent is that version, or
+    /// a join whose parents include it. Nothing else is read.
+    fn moves(self, store: &Bounded) -> FeedResult<Vec<(WitnessedMove, Option<Hash>)>> {
+        let (mut used, mut moves) = (HashSet::new(), Vec::new());
+        for (to, to_version, source, parent) in self.candidates {
+            let Some(&(tombstone, was)) = self.tombstones.get(&source) else {
+                continue;
+            };
+            if used.contains(&source) {
                 continue;
             }
-            witness = Some(parent);
+            let mut witness = None;
+            if parent != was {
+                let join = load::record(store, &parent).map_err(|e| store.error(e))?;
+                if !join.is_merge() || !join.parents.contains(&was) {
+                    continue;
+                }
+                witness = Some(parent);
+            }
+            used.insert(source.clone());
+            let m = WitnessedMove {
+                from: source,
+                to,
+                from_version: tombstone,
+                to_version,
+            };
+            moves.push((m, witness));
         }
-        used.insert(source.clone());
-        let m = WitnessedMove {
-            from: source,
-            to: entry.path.clone(),
-            from_version: tombstone,
-            to_version: entry.version,
-        };
-        moves.push((m, witness));
+        Ok(moves)
     }
-    Ok(moves)
 }
 
 /// The source of `path` under a move of `from` to `to`: `from` itself, or

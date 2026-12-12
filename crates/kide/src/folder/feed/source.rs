@@ -56,6 +56,9 @@ pub struct Limits {
     /// read, diffing and walking its generation.
     pub object_bytes: u64,
     pub read_bytes: u64,
+    /// Bytes one acquisition may hold while it works: the versions it
+    /// walks and what it keeps to witness moves.
+    pub scratch_bytes: u64,
     /// A pin's lifetime from its acquisition; it is never renewed.
     pub ttl_ms: u64,
     /// Open subscriptions, in all and per peer, and notices each may hold
@@ -86,6 +89,7 @@ impl Limits {
             self.segment_bytes,
             self.object_bytes,
             self.read_bytes,
+            self.scratch_bytes,
             self.ttl_ms,
         ];
         if counts.contains(&0) || bytes.contains(&0) {
@@ -351,7 +355,7 @@ impl Feed {
         let view = self.view(seq, log.last().map_or(seq, |l| l.0))?;
         drop(log);
         let l = &self.limits;
-        let store = Bounded::new(view.store(), l.object_bytes, l.read_bytes);
+        let store = Bounded::new(view.store(), l.object_bytes, l.read_bytes, l.scratch_bytes);
         let mut closure = self.ledger.closure();
         walk(&store, &resulting, &mut closure, l.closure_ids)?;
         let c = commit(

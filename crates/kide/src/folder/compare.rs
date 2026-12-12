@@ -32,16 +32,34 @@ pub fn compare_at_most(
     remote: &Hash,
     max: usize,
 ) -> Result<Option<Vec<Differ>>> {
+    let mut out = Vec::new();
+    let all = compare_each(store, local, remote, &mut |d| {
+        if out.len() == max {
+            return Ok(false);
+        }
+        out.push(d);
+        Ok(true)
+    })?;
+    Ok(all.then_some(out))
+}
+
+/// Gives `each` every differing path in order, holding none of them,
+/// until it returns `false`; whether it saw them all.
+pub fn compare_each(
+    store: &dyn ObjectStore,
+    local: Option<&Hash>,
+    remote: &Hash,
+    each: &mut dyn FnMut(Differ) -> Result<bool>,
+) -> Result<bool> {
     let mut a = match local {
         Some(local) => Cursor::new(store, local)?,
         None => Cursor::empty(store),
     };
     let mut b = Cursor::new(store, remote)?;
-    let mut out = Vec::new();
     loop {
         if a.buf.is_empty() && b.buf.is_empty() {
             match (a.top(), b.top()) {
-                (None, None) => return Ok(Some(out)),
+                (None, None) => return Ok(true),
                 (Some(x), Some(y)) if x.0 == y.0 => {
                     a.items.pop(); // equal subtrees: equal entries
                     b.items.pop();
@@ -79,17 +97,17 @@ pub fn compare_at_most(
             Ordering::Equal => (a.buf.pop_front(), b.buf.pop_front()),
         };
         if local != remote {
-            if out.len() == max {
-                return Ok(None);
-            }
             let path = local.as_ref().or(remote.as_ref()).map(|e| e.path.clone());
             // One side is present: a buffer was non-empty.
             let path = path.unwrap_or_default();
-            out.push(Differ {
+            let d = Differ {
                 path,
                 local,
                 remote,
-            });
+            };
+            if !each(d)? {
+                return Ok(false);
+            }
         }
     }
 }

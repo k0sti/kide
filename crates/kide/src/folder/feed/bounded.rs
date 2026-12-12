@@ -2,7 +2,7 @@
 //! size is checked before it is read, and all reads draw on one budget, so
 //! diffing and walking a generation allocate nothing beyond the limits.
 
-use super::source::FeedError;
+use super::source::{FeedError, FeedResult};
 use crate::error::{Error, Result};
 use crate::hash::Hash;
 use crate::iface::ObjectStore;
@@ -13,15 +13,30 @@ pub(super) struct Bounded<'a> {
     max: u64,
     /// Bytes still to be read, and why a read was refused, if one was.
     left: Mutex<(u64, Option<String>)>,
+    /// Bytes the acquisition may still hold while it works.
+    scratch: Mutex<u64>,
 }
 
 impl<'a> Bounded<'a> {
-    pub fn new(store: &'a dyn ObjectStore, max: u64, budget: u64) -> Bounded<'a> {
+    pub fn new(store: &'a dyn ObjectStore, max: u64, budget: u64, scratch: u64) -> Bounded<'a> {
         Bounded {
             store,
             max,
             left: Mutex::new((budget, None)),
+            scratch: Mutex::new(scratch),
         }
+    }
+
+    /// Reserves `n` bytes of working memory before it is allocated.
+    pub fn scratch(&self, n: u64) -> FeedResult<()> {
+        let mut left = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if *left < n {
+            return Err(FeedError::TooLarge(
+                "the working bytes of an acquisition".into(),
+            ));
+        }
+        *left -= n;
+        Ok(())
     }
 
     /// `e` as the feed reports it: `TooLarge` if a bound refused a read.

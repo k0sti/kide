@@ -42,6 +42,7 @@ fn limits() -> Limits {
         part_bytes: MIN_PART_BYTES,
         object_bytes: 1 << 20,
         read_bytes: 1 << 30,
+        scratch_bytes: 1 << 20,
         ttl_ms: 1000,
         subscribers: 2,
         subscribers_per_peer: 2,
@@ -836,4 +837,58 @@ fn a_pinned_view_is_charged_what_it_holds_through_later_writes() {
     assert_eq!(feed.charged().1, backing);
     let root = content(&feed, &snap);
     assert!(feed.object("f", &snap.header.pin, &root).is_ok());
+}
+
+#[test]
+fn working_bytes_are_reserved_before_they_are_held() {
+    let mut fx = Fx::new();
+    let long = "d".repeat(200);
+    // Kept, so that removing the others is not a mass deletion.
+    for i in 0..110 {
+        fs::write(fx.tmp.path().join(format!("k{i}")), b"k").unwrap();
+    }
+    for i in 0..100 {
+        let p = fx.tmp.path().join(format!("{long}{i:03}"));
+        fs::write(p, format!("{i}")).unwrap();
+    }
+    fx.scan();
+    let wide = Limits {
+        part_effects: 256,
+        ..limits()
+    };
+    let mut replica = Replica::default();
+    let feed = fx.feed(wide.clone());
+    let cursor = replica.take(&feed, feed.snapshot("f").unwrap());
+    for i in 0..100 {
+        fs::remove_file(fx.tmp.path().join(format!("{long}{i:03}"))).unwrap();
+    }
+    fx.scan();
+    let seen = Arc::new(Mutex::new((0, 0)));
+    fx.folder.store = Arc::new(Recording(fx.folder.store.clone(), seen.clone()));
+    let read = |scratch: u64| {
+        *seen.lock().unwrap() = (0, 0);
+        let feed = fx.feed(Limits {
+            scratch_bytes: scratch,
+            ..wide.clone()
+        });
+        let r = feed.changes("f", &cursor).map(|_| ());
+        (r, seen.lock().unwrap().1)
+    };
+    // Each tombstone kept to witness a move holds its path.
+    let (r, small) = read(1000);
+    assert!(matches!(r, Err(FeedError::TooLarge(_))), "{r:?}");
+    let (r, whole) = read(1 << 20);
+    r.unwrap();
+    assert!(
+        small < whole / 2,
+        "stopped early: {small} of {whole} bytes read"
+    );
+    // Walking a snapshot holds each entry's version.
+    let feed = fx.feed(Limits {
+        scratch_bytes: 32,
+        ..limits()
+    });
+    fx.write("a", b"1");
+    fx.write("b", b"2");
+    assert!(matches!(feed.snapshot("f"), Err(FeedError::TooLarge(_))));
 }
