@@ -907,3 +907,78 @@ fn a_push_cut_short_by_its_budget_is_completed_by_the_walk() {
     }
     assert!(t.staging.ids().unwrap().is_empty());
 }
+
+/// A store that counts its reads, its views' included.
+struct Gets(Arc<dyn ObjectStore>, Arc<std::sync::atomic::AtomicU64>);
+
+impl Gets {
+    fn count(&self) -> u64 {
+        self.1.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl ObjectStore for Gets {
+    fn read_view_within(&self, max: u64) -> Result<Option<(Arc<dyn ObjectStore>, u64)>> {
+        let view = self.0.read_view_within(max)?;
+        Ok(view.map(|(v, n)| (Arc::new(Gets(v, self.1.clone())) as Arc<dyn ObjectStore>, n)))
+    }
+    fn has(&self, id: &Hash) -> Result<bool> {
+        self.0.has(id)
+    }
+    fn size(&self, id: &Hash) -> Result<u64> {
+        self.0.size(id)
+    }
+    fn get(&self, id: &Hash) -> Result<Vec<u8>> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.get(id)
+    }
+    fn put(&self, bytes: &[u8]) -> Result<Hash> {
+        self.0.put(bytes)
+    }
+    fn put_known(&self, id: &Hash, bytes: &[u8]) -> Result<()> {
+        self.0.put_known(id, bytes)
+    }
+    fn remove(&self, id: &Hash) -> Result<()> {
+        self.0.remove(id)
+    }
+    fn ids(&self) -> Result<Vec<Hash>> {
+        self.0.ids()
+    }
+}
+
+/// A readable tree larger than one answer's budget: a root above 3,000
+/// objects side by side, each linking to an absent id, and a chain of
+/// 300. Returns the store, the root and the bottom of the chain.
+fn broad_and_deep() -> (Arc<Gets>, Hash, Hash) {
+    let store = Arc::new(Gets(Arc::new(MemStore::new()), Default::default()));
+    let put = |links: &[(Want, Hash)]| store.put(&Plain::object(links)).unwrap();
+    // Each links to an id stored nowhere, so each is its own.
+    let mut links: Vec<_> = (0..3000u32)
+        .map(|i| {
+            let mut h = [6; 32];
+            h[..4].copy_from_slice(&i.to_le_bytes());
+            (Want::Object, put(&[(Want::Object, Hash(h))]))
+        })
+        .collect();
+    let bottom = put(&[]);
+    let mut deep = put(&[(Want::Object, bottom)]);
+    for _ in 0..300 {
+        deep = put(&[(Want::Object, deep)]);
+    }
+    links.push((Want::Object, deep));
+    let root = put(&links);
+    (store, root, bottom)
+}
+
+#[test]
+fn an_absent_id_is_missing_without_a_walk() {
+    let (store, root, _) = broad_and_deep();
+    let served = reading(store.clone(), root, Arc::new(Plain), |_, _| true);
+    for i in 0..3u8 {
+        let mut s = connect(served.clone());
+        let before = store.count();
+        let got = s.get(&[Hash([i; 32])]).unwrap();
+        assert!(matches!(got[0], Err(Error::NotFound(_))), "{got:?}");
+        assert_eq!(store.count() - before, 0, "no read of the grants' walk");
+    }
+}

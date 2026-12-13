@@ -5,7 +5,7 @@
 //! so a push never sits in memory.
 
 use super::ScopeRule;
-use super::grants::{Grants, Spent};
+use super::grants::{Grants, Spent, held};
 use crate::format::node::Node;
 use crate::hash::Hash;
 use crate::iface::Profile;
@@ -111,10 +111,13 @@ impl Push {
             }
             if let Some(g) = grants.as_deref_mut() {
                 // Finding `want` widens the grants within the push's budget:
-                // once it is spent, `want` is not allowed and the push ends.
+                // once it is spent, `want` is not allowed and the push ends;
+                // an id the store lacks needs no walk. (Get's walk, in
+                // `Grants::allows`, is not budgeted: §4.3.)
                 // Below `want`, every readable object was granted when its
                 // parent was walked.
                 let readable = match id == self.want {
+                    true if !held(store, &id) => false,
                     true => g.allows_within(&id, &mut |at| self.budgeted(store, at)),
                     false => g.has(&id),
                 };

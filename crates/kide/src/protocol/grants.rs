@@ -14,6 +14,14 @@ use crate::walk::{Kind, children, join};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
+/// Whether `store` holds `id`, by its index: an id it lacks needs no walk.
+pub(super) fn held(store: &dyn ObjectStore, id: &Hash) -> bool {
+    store.has(id).unwrap_or_else(|e| {
+        log!("read rights for {id}: {e}");
+        false
+    })
+}
+
 /// One way an object was granted: its kind and its path.
 type Grant = (Kind, String);
 
@@ -55,7 +63,15 @@ impl Grants {
     }
 
     /// Whether `id` may be served: granted, or found below what was granted.
+    /// An id the store does not hold is not, without a walk. The walk is
+    /// unbudgeted, for Get and GetChildren: each grant is widened at most
+    /// once, so a session reads at most the closure it may read. A new
+    /// session starts again; bounding that across sessions belongs to the
+    /// host's connection and rate policy (§4.3).
     pub(super) fn allows(&mut self, store: &dyn ObjectStore, id: &Hash) -> bool {
+        if !self.has(id) && !held(store, id) {
+            return false;
+        }
         self.allows_within(id, &mut |at| match store.get(at) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) => {
@@ -238,10 +254,11 @@ mod tests {
             state: vec![],
         };
         let top = store.put(&record.encode().unwrap()).unwrap();
+        let unlinked = store.put(b"stored, linked from nowhere").unwrap();
         store.1.lock().unwrap().clear();
         let all = Arc::new(|_: Option<&PeerKey>, _: &str| true);
         let mut g = Grants::new(Some(Arc::new(Versions)), all, None, top);
-        assert!(!g.allows(&store, &Hash([9; 32])), "an id it lacks");
+        assert!(!g.allows(&store, &unlinked), "an id below nothing granted");
         let read = store.1.lock().unwrap().clone();
         assert!(read.contains(&root.id), "the content's node is read");
         assert!(chunks.len() > 1, "the content has chunks");

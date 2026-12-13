@@ -34,7 +34,9 @@ pub trait ObjectStore: Send + Sync {
             None => Err(Error::Invalid("no view within u64::MAX bytes".into())),
         }
     }
-    /// Whether the object is stored. `Io` if the store cannot be read.
+    /// Whether the object is stored, from what the store knows of it (an
+    /// index, a map), never by reading its bytes: read rights ask it before
+    /// they walk (§4.2). `Io` if the store cannot be read.
     fn has(&self, id: &Hash) -> Result<bool>;
     /// The object's bytes. `NotFound` if absent; `Corrupt` if the stored bytes
     /// do not hash to `id`; `Io` if the store cannot be read.
