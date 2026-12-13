@@ -5,7 +5,7 @@
 //! so a push never sits in memory.
 
 use super::ScopeRule;
-use super::grants::Grants;
+use super::grants::{Grants, Spent};
 use crate::format::node::Node;
 use crate::hash::Hash;
 use crate::iface::Profile;
@@ -110,10 +110,12 @@ impl Push {
                 continue;
             }
             if let Some(g) = grants.as_deref_mut() {
+                // Finding `want` widens the grants within the push's budget:
+                // once it is spent, `want` is not allowed and the push ends.
                 // Below `want`, every readable object was granted when its
                 // parent was walked.
                 let readable = match id == self.want {
-                    true => g.allows(store, &id),
+                    true => g.allows_within(&id, &mut |at| self.budgeted(store, at)),
                     false => g.has(&id),
                 };
                 if !readable {
@@ -264,6 +266,15 @@ impl Push {
         self.read_bytes += size;
         let bytes = store.get(id).ok()?;
         (bytes.len() as u64 == size).then_some(bytes)
+    }
+
+    /// `read` for the grants: `Err(Spent)` if the budget refused it.
+    fn budgeted(&mut self, store: &dyn ObjectStore, id: &Hash) -> Result<Option<Vec<u8>>, Spent> {
+        let bytes = self.read(store, id);
+        match bytes.is_none() && self.spent() {
+            true => Err(Spent),
+            false => Ok(bytes),
+        }
     }
 
     fn spent(&self) -> bool {
@@ -503,6 +514,51 @@ mod tests {
             ),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn finding_an_ungranted_want_reads_within_the_budget() {
+        let store = Counting(MemStore::new(), Default::default());
+        let put = |links: &[(Want, Hash)]| store.put(&Plain::object(links)).unwrap();
+        // Granted: a root above 3,000 objects side by side and a chain of
+        // 300, together more than the budget.
+        let wide: Vec<_> = (0..3000u32)
+            .map(|i| {
+                let mut h = [6; 32];
+                h[..4].copy_from_slice(&i.to_le_bytes());
+                (Want::Object, put(&[(Want::Object, Hash(h))]))
+            })
+            .collect();
+        let mut deep = put(&[(Want::Object, Hash([4; 32]))]);
+        let bottom = deep;
+        for _ in 0..300 {
+            deep = put(&[(Want::Object, deep)]);
+        }
+        let mut links = wide;
+        links.push((Want::Object, deep));
+        let root = put(&links);
+        // Not granted: nothing granted links to it.
+        let want = put(&[(Want::Object, Hash([5; 32]))]);
+        let all = Arc::new(|_: Option<&crate::auth::PeerKey>, _: &str| true);
+        let mut g = Grants::new(Some(Arc::new(Plain)), all, None, root);
+        let gets = || store.1.load(std::sync::atomic::Ordering::SeqCst);
+        // The object budget.
+        let mut p = Push::new(Arc::new(Plain), None, want, vec![], vec![]);
+        assert!(p.next(&store, Some(&mut g)).is_none(), "nothing is pushed");
+        assert!(gets() <= WORK_READS, "{} reads", gets());
+        assert!(p.next(&store, Some(&mut g)).is_none(), "over");
+        // The byte budget.
+        let before = gets();
+        let mut p = Push::new(Arc::new(Plain), None, want, vec![], vec![]);
+        p.max_bytes = 10_000;
+        assert!(p.next(&store, Some(&mut g)).is_none());
+        assert!(p.read_bytes <= p.max_bytes, "{} bytes", p.read_bytes);
+        let least = Plain::object(&[(Want::Object, root)]).len() as u64;
+        let n = gets() - before;
+        assert!(n > 0 && n <= 10_000 / least, "{n} reads");
+        // What the budget left unread is still on the frontier.
+        assert!(g.allows(&store, &bottom), "the grants stay whole");
+        assert!(!g.allows(&store, &want));
     }
 
     /// `data` as content below a profile object: its ids, the object first.

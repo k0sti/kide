@@ -17,6 +17,12 @@ use std::sync::Arc;
 /// One way an object was granted: its kind and its path.
 type Grant = (Kind, String);
 
+/// A read's budget ran out.
+pub(super) struct Spent;
+
+/// Reads an object for `allows_within`.
+pub(super) type Reader<'a> = dyn FnMut(&Hash) -> Result<Option<Vec<u8>>, Spent> + 'a;
+
 pub(super) struct Grants {
     profile: Option<Arc<dyn Profile>>,
     may: Arc<ReadRule>,
@@ -50,6 +56,20 @@ impl Grants {
 
     /// Whether `id` may be served: granted, or found below what was granted.
     pub(super) fn allows(&mut self, store: &dyn ObjectStore, id: &Hash) -> bool {
+        self.allows_within(id, &mut |at| match store.get(at) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) => {
+                log!("read rights below {at}: {e}");
+                Ok(None)
+            }
+        })
+    }
+
+    /// `allows`, reading through `read`: `Ok(None)` for an object that
+    /// cannot be read, `Err(Spent)` once the caller's budget is spent. Then
+    /// `id` is not allowed, and the grant whose object was not read stays
+    /// on the frontier, to be widened later.
+    pub(super) fn allows_within(&mut self, id: &Hash, read: &mut Reader) -> bool {
         while !self.granted.contains_key(id) {
             let Some((at, grant)) = self.frontier.pop_front() else {
                 return false;
@@ -63,9 +83,13 @@ impl Grants {
                 self.mark(&at, &grant);
                 continue;
             }
-            match store.get(&at) {
-                Ok(bytes) => self.widen(&at, &grant, &bytes),
-                Err(e) => log!("read rights below {at}: {e}"),
+            match read(&at) {
+                Ok(Some(bytes)) => self.widen(&at, &grant, &bytes),
+                Ok(None) => {}
+                Err(Spent) => {
+                    self.frontier.push_front((at, grant));
+                    return false;
+                }
             }
         }
         true
