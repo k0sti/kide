@@ -11,7 +11,7 @@
 //! nothing unless it succeeds, and writes `HEAD` last, so the daemon may be
 //! killed at any moment.
 
-use crate::heads::Wake;
+use crate::heads::{WAKE_CAPACITY, Wake};
 use kide::error::{Error, Result};
 use kide::folder::Folder;
 use kide::folder::config::Config;
@@ -205,8 +205,8 @@ pub fn run(folder: &mut Folder, d: Daemon, stop: &AtomicBool) {
 }
 
 /// Waits up to `wait` for wakes, and brings forward the scan or the pulls
-/// they ask for; takes every wake already queued, so a burst of changes
-/// makes one scan. A pull asked for by a peer's announcement runs even
+/// they ask for; drains at most one queue's capacity so producers cannot
+/// starve the daemon. A pull asked for by a peer's announcement runs even
 /// while that peer is backing off: the announcement says it is reachable.
 fn woken(rx: &Receiver<Wake>, wait: Duration, next_scan: &mut Instant, peers: &mut [Peer]) {
     let first = match rx.recv_timeout(wait) {
@@ -215,7 +215,10 @@ fn woken(rx: &Receiver<Wake>, wait: Duration, next_scan: &mut Instant, peers: &m
         Err(RecvTimeoutError::Disconnected) => return sleep(wait),
     };
     let now = Instant::now();
-    for w in std::iter::once(first).chain(rx.try_iter()) {
+    for w in std::iter::once(first)
+        .chain(rx.try_iter())
+        .take(WAKE_CAPACITY)
+    {
         match w {
             Wake::Scan => *next_scan = now,
             Wake::Pull(i) => {
@@ -230,6 +233,21 @@ fn woken(rx: &Receiver<Wake>, wait: Duration, next_scan: &mut Instant, peers: &m
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wake_burst_does_not_starve_the_daemon() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..100 {
+            tx.send(Wake::Scan).unwrap();
+        }
+        let mut next = Instant::now() + Duration::from_secs(60);
+        woken(&rx, Duration::ZERO, &mut next, &mut []);
+        assert!(next <= Instant::now());
+        assert!(
+            rx.try_recv().is_ok(),
+            "a drain must have a finite work bound"
+        );
+    }
 
     #[test]
     fn backoff_doubles_up_to_five_minutes() {

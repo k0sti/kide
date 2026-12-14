@@ -10,7 +10,7 @@ use kide::error::Result;
 use kide::hash::Hash;
 use kide::iface::{Live, LiveEvent, LiveEvents, Transport};
 use kide::log;
-use std::sync::mpsc::{Sender, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,6 +28,22 @@ pub enum Wake {
     Scan,
     /// The peer with this index announced a root: pull from it now.
     Pull(usize),
+}
+
+/// Hints may be dropped: timers remain authoritative (§5.8).
+pub const WAKE_CAPACITY: usize = 32;
+
+pub fn wake_channel() -> (SyncSender<Wake>, Receiver<Wake>) {
+    sync_channel(WAKE_CAPACITY)
+}
+
+/// Never block a network reader or file watcher. False means shutdown;
+/// a full queue loses only an early wake, recovered by the periodic timers.
+pub fn notify(wake: &SyncSender<Wake>, event: Wake) -> bool {
+    match wake.try_send(event) {
+        Ok(()) | Err(TrySendError::Full(_)) => true,
+        Err(TrySendError::Disconnected(_)) => false,
+    }
 }
 
 /// The server side: the root, and the sessions that follow it.
@@ -88,7 +104,7 @@ impl Heads {
 /// the peer's index whenever it announces a root, on a thread per peer that
 /// opens a new session after one ends, waiting longer each time it fails.
 /// The threads end when `wake` has no receiver.
-pub fn follow(transport: Arc<dyn Transport>, peers: Vec<String>, wake: Sender<Wake>) {
+pub fn follow(transport: Arc<dyn Transport>, peers: Vec<String>, wake: SyncSender<Wake>) {
     for (i, addr) in peers.into_iter().enumerate() {
         let (t, wake) = (transport.clone(), wake.clone());
         thread::spawn(move || {
@@ -111,14 +127,14 @@ pub fn follow(transport: Arc<dyn Transport>, peers: Vec<String>, wake: Sender<Wa
 }
 
 /// One session following `addr`; false once nothing receives wakes.
-fn session(t: &dyn Transport, addr: &str, i: usize, wake: &Sender<Wake>) -> Result<bool> {
+fn session(t: &dyn Transport, addr: &str, i: usize, wake: &SyncSender<Wake>) -> Result<bool> {
     let (tx, rx) = sync_channel(16);
     let live = t.live(addr, tx)?;
     live.open(STREAM, &[])?;
     for (_, e) in rx {
         match e {
             LiveEvent::Open { .. } | LiveEvent::Update { .. } => {
-                if wake.send(Wake::Pull(i)).is_err() {
+                if !notify(wake, Wake::Pull(i)) {
                     let _ = live.bye();
                     return Ok(false);
                 }
@@ -131,4 +147,22 @@ fn session(t: &dyn Transport, addr: &str, i: usize, wake: &Sender<Wake>) -> Resu
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wake_bursts_are_bounded_and_do_not_block_producers() {
+        let (wake, rx) = wake_channel();
+        for i in 0..100_000 {
+            assert!(notify(&wake, Wake::Pull(i % 31)));
+        }
+        assert_eq!(rx.try_iter().count(), WAKE_CAPACITY);
+        assert!(notify(&wake, Wake::Scan), "draining permits new hints");
+        assert_eq!(rx.try_recv().unwrap(), Wake::Scan);
+        drop(rx);
+        assert!(!notify(&wake, Wake::Scan), "disconnect stops followers");
+    }
 }

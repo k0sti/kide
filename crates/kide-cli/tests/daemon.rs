@@ -30,7 +30,6 @@ use kide_cli::watch::watch_folder;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -134,7 +133,7 @@ fn woken_daemon(
     let server = Server::start("127.0.0.1:0".parse().unwrap(), loopback, served).unwrap();
     let start = move |peer: String| {
         thread::spawn(move || {
-            let (wake, wakes) = channel();
+            let (wake, wakes) = kide_cli::heads::wake_channel();
             watch_folder(&folder, wake.clone()).unwrap();
             let transport: Arc<dyn Transport> = Arc::new(Tcp::default());
             follow(transport.clone(), vec![peer.clone()], wake);

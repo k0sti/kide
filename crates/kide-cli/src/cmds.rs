@@ -21,14 +21,14 @@ use kide::time::now_secs;
 use kide::transport::Served;
 use kide::workspace::PlainFolder;
 use kide_cli::daemon::{Daemon, Timers};
-use kide_cli::heads::{Heads, Wake, follow};
+use kide_cli::heads::{Heads, Wake, follow, wake_channel};
 use kide_cli::network::Network;
 use kide_cli::quic::{self, Serving};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 
 pub fn init(a: &Args) -> Out<()> {
@@ -400,7 +400,7 @@ pub fn run(a: &Args) -> Out<()> {
         Mode::Sync => &net.peers[..],
         Mode::Send => &[],
     };
-    let (wake, wakes) = channel();
+    let (wake, wakes) = wake_channel();
     watch(&folder, wake.clone());
     let transport = quic::client(&folder)?;
     follow(
@@ -436,14 +436,14 @@ pub fn run(a: &Args) -> Out<()> {
 /// Starts the file watcher; without one the daemon scans only every
 /// `scan_interval`.
 #[cfg(feature = "watch")]
-fn watch(folder: &Folder, wake: Sender<Wake>) {
+fn watch(folder: &Folder, wake: SyncSender<Wake>) {
     if let Err(e) = kide_cli::watch::watch_folder(folder, wake) {
         eprintln!("kide: no file watcher ({e}); scanning every scan_interval");
     }
 }
 
 #[cfg(not(feature = "watch"))]
-fn watch(_: &Folder, _: Sender<Wake>) {}
+fn watch(_: &Folder, _: SyncSender<Wake>) {}
 
 fn lock(head: &Mutex<Hash>) -> std::sync::MutexGuard<'_, Hash> {
     // A poisoned lock only means another thread panicked; a hash is intact.
