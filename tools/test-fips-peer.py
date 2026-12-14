@@ -17,7 +17,7 @@ class Peer(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)/'peer'
+        self.root = (Path(tmp.name)/'peer').resolve()
 
     def call(self, *args, check=True):
         result = subprocess.run([sys.executable,str(SCRIPT),'--root',str(self.root),
