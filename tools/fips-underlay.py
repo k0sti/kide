@@ -37,7 +37,7 @@ def relay(left, right, process):
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    transient = {errno.EAGAIN, errno.EWOULDBLOCK, errno.ECONNREFUSED,
+    transient = {errno.EAGAIN, errno.EWOULDBLOCK, errno.ECONNREFUSED, errno.EPERM,
                  errno.ENOBUFS, errno.ENETUNREACH, errno.EHOSTUNREACH}
     try:
         while not stopped and process.poll() is None:

@@ -2,6 +2,8 @@
 """Opt-in real network-namespace tests: python3 tools/test-fips-underlay.py."""
 
 import os
+import shutil
+import time
 from pathlib import Path
 import socket
 import subprocess
@@ -43,6 +45,38 @@ class Underlay(unittest.TestCase):
         self.endpoint.sendto(b"authorized reply", source)
         out, err = self.process.communicate(timeout=4)
         self.assertEqual(self.process.returncode, 0, (out, err))
+
+    @unittest.skipUnless(shutil.which("nft"), "nft required for firewall disruption")
+    def test_firewall_drop_recovers_without_restarting_bridge(self):
+        self.start("import os,socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); "
+                   "s.bind(('127.0.0.1',2121)); s.settimeout(4); "
+                   "s.sendto(str(os.getpid()).encode(),('127.0.0.1',22121)); "
+                   "assert s.recv(65535)==b'recovered'; "
+                   "s.sendto(b'recovered',('127.0.0.1',22121)); "
+                   "assert s.recv(65535)==b'ack'")
+        packet, source = self.endpoint.recvfrom(65535)
+        prefix = ["nsenter", "-t", str(int(packet)), "-U", "-n",
+                  "--preserve-credentials", "--", shutil.which("nft")]
+        def nft(*args):
+            return subprocess.run(prefix+list(args),check=True,capture_output=True,
+                                  text=True,timeout=2).stdout
+        nft("add", "table", "inet", "disruption")
+        nft("add", "chain", "inet", "disruption", "output",
+            "{ type filter hook output priority -10; policy accept; }")
+        nft("add", "rule", "inet", "disruption", "output",
+            "udp", "dport", "2121", "counter", "drop")
+        self.endpoint.sendto(b"blocked", source)
+        until=time.monotonic()+2
+        while "packets 0" in nft("list", "table", "inet", "disruption"):
+            self.assertLess(time.monotonic(),until,"probe did not hit drop rule")
+            time.sleep(.02)
+        nft("delete", "table", "inet", "disruption")
+        self.endpoint.sendto(b"recovered", source)
+        packet,_=self.endpoint.recvfrom(65535)
+        self.assertEqual(packet,b"recovered")
+        self.endpoint.sendto(b"ack",source)
+        out,err=self.process.communicate(timeout=4)
+        self.assertEqual(self.process.returncode,0,(out,err))
 
     def test_shutdown_reaps_namespace_command(self):
         self.start("import os,socket,time; "
