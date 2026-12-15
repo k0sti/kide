@@ -20,7 +20,8 @@ traits. Applications choose admission, read rights, partial views and review
 policy. QUIC/WebTransport supplies native and browser connectivity; optional
 HTTPS/WebSocket supplies TCP 443 sync, reverse pulls and live control when UDP
 is blocked. TLS verifies the server and the same challenge admits devices. Plain TCP
-is for local testing only. FIPS is experimental pending a two-machine run. Accounts, user interfaces and access
+is for local testing only. FIPS IPv6/TCP has a pinned Linux–macOS acceptance recipe; its host firewall
+policy is part of the identity boundary. Accounts, user interfaces and access
 policy belong to applications such as Kota.
 
 The API and formats are pre-release. Objects are not encrypted at rest, and

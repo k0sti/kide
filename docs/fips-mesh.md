@@ -1,14 +1,18 @@
 # FIPS mesh acceptance
 
-FIPS remains experimental: the local namespace fixture passes, but the
-Linux–macOS acceptance run is still pending. A local fixture is not evidence
-of two real machines. No Kota service participates in this fixture's data path.
+The pinned IPv6/TCP adapter passed the Linux–macOS acceptance run on
+2026-12-15, including offline conflicts, unavailable objects, restart, route
+disruption and refused peers. No Kota service participates in the data path.
+This validates the tested hosts and firewall boundary, not arbitrary host policy
+or the native datagram API.
 
 ## Pins and interface
 
 | Component | Revision |
 | --- | --- |
-| Kide code under test | This recipe's commit, based on `c72645a` (format/protocol 8); record `git rev-parse HEAD` |
+| Kide CLI under test | `7adbe8988d56408a8c526d0681fb163e59303540` (format/protocol 8); macOS built parent `fa695c1a734dd6ceff7d01cd92c7e7b01fe05deb`, identical production code |
+| Linux UDP bridge | `e1c7a1a2092770c04d80557cf3ea11fcaa59ed84` (adds firewall-denial recovery; no Rust change) |
+| Darwin host configuration | nix-config `a3fcfad37e286e3ab1090def0e6c8ebbc39bae78` |
 | FIPS | [v0.5.3, `f4a5b4a8e61e340e6be7551608109a5c399f8353`](https://github.com/jmcorgan/fips/tree/f4a5b4a8e61e340e6be7551608109a5c399f8353) |
 | FIPS build | Its checked-in `Cargo.lock`, `flake.lock`, Rust 1.94.1 toolchain |
 | Local host | Linux x86_64, unprivileged user/network namespaces, `/dev/net/tun` |
@@ -101,7 +105,23 @@ The host must drop traffic **to its own exact FIPS address** received on any
 interface other than its FIPS TUN, including loopback. Merely trusting `fips0`,
 filtering only mesh ingress, or filtering a whole overlapping `fd00::/8` range
 does not establish this boundary. On Linux the fixture installs the rule printed
-by Kide, with a counter. A privileged local process can alter routes/firewalls or
+by Kide, with a counter. On Darwin, local delivery can appear on the
+address-owning utun; an inbound interface exception alone failed actual probes.
+The tested own PF anchor uses **both** rules, with the exact disposable address:
+
+```pf
+block drop in quick on ! utunN inet6 to OWN_FIPS_IPV6
+block drop out quick inet6 to OWN_FIPS_IPV6
+```
+
+The outgoing rule blocks local self-address traffic, including a local Kide
+client targeting that address. Use the private Unix socket for fixture control.
+The service requires the stock literal com.apple filter anchor, permits its exact
+stock scrub-anchor form, and refuses extra root policy or skipped interfaces.
+It never reloads the global ruleset. Before serving, fresh local TCP/UDP/ICMP
+probes must increment the outgoing drop counter, while authenticated remote
+TUN traffic and replies succeed. Repeat after restart and verify cleanup.
+A privileged local process can alter routes/firewalls or
 read daemon keys and is outside this boundary. The FIPS daemon and local host
 administrator are trusted; this does not encrypt stored objects.
 
@@ -116,21 +136,138 @@ recover dropped hints. A focused burst test exercises 100,000 notifications and
 the shutdown path. These are source-level bounds, not a measured memory ceiling
 under hostile load or a claim about all internal FIPS queues.
 
-## Real machines: pending
+## Real machines: passed 2026-12-15
 
-Required next topology: Linux ↔ macOS, static FIPS peer keys, no Kota sync
-server in the data path. Reuse the pinned daemon, synthetic folders and cases
-above; record both OS versions, exact Kide/config revisions, underlay endpoints,
-actual TUN names, firewall rules/counters, timings, roots and verification output.
-Test each direction, offline edits, FIPS and Kide restarts, carrier disruption,
-refusal and source spoofing. Do not copy real host identity keys into the fixture.
+```mermaid
+flowchart LR
+  subgraph Linux[Linux x86_64]
+    A[A: granted folder peer + FIPS, rootless namespace]
+    C[C: FIPS mesh peer, no folder grant]
+  end
+  B[macOS arm64: Kide + root-owned FIPS, actual utun5]
+  A <-->|IPv6/TCP inside FIPS UDP over Tailscale| B
+  C -->|actual source refused, no folder files| B
+```
 
-MacBook is managed by `nix-config` (`hosts/macbook`). Prepare the pinned package
-and service there before asking for a rebuild. macOS assigns an actual `utunN`
-name: discover and verify it, and enforce the destination-specific boundary with
-the host's firewall before starting a Kide listener. Linux nftables instructions
-are not a macOS firewall recipe. This document does not yet claim the Darwin
-service or its firewall has been validated.
+Linux ran NixOS 27.05, kernel 6.18.66; macOS ran 15.6.1 (24G90).
+The underlay used connected UDP endpoints on the hosts' Tailscale IPv4 addresses:
+Linux ports 22122/22123, macOS port 2121. Initially a Helsinki DERP relay was
+observed; a final probe used a direct UDP endpoint. This is a report of the
+observed paths, not a promise of direct physical connectivity. Kide only spoke
+to the peer-derived IPv6 addresses. No Kota sync endpoint was configured.
+
+| Actual two-machine exercise | Result |
+| --- | --- |
+| Linux baseline → macOS | Three synthetic files received, 0.76s |
+| macOS edit → Linux | New file returned and roots agreed, 2.00s |
+| Mesh-reachable C refused | macOS logged C's actual FIPS source; pull failed and C had no folder files |
+| Corrupt / missing object | Both failed with the exact injected object ID; macOS HEAD and files unchanged; restoring source repaired sync |
+| Offline prose / binary / move | Expected prose merged, both binary variants and offline-edited move content retained on both hosts |
+| Persistent macOS FIPS + Kide restart | Same public identity, new owned daemon PID; offline edits converged 20.38s after route restoration |
+| 35s UDP route outage | New file absent remotely during outage; 178 datagrams dropped; same bridge and peers recovered in 1.99s |
+| Integrity | Both verified 61 objects and equal roots |
+| Darwin identity boundary | Local TCP EACCES, UDP and ICMP dropped; outgoing counter +3 packets / 189B; authenticated remote ping/replies allowed. Repeated after restart |
+| Cleanup | Owned daemons, utun and fd00::/8 route removed; own PF rules/token released; prior Tailscale routes and normal network retained |
+
+Final root on both machines:
+`e1454661266c3cc4e9d46c95d5804f9d76681ba2612119e607855c60c4476cd5`.
+The injected unavailable object was
+`18c87373c683396f7ec1b9c686e88d2dca317c0f310044e1589bf7dd302626dc`.
+
+| Binary | SHA-256 |
+| --- | --- |
+| Linux Kide, debug | `42927f0a868d62337f9c6d1793e98d48d32313c1b603b72345b7df45b4fe5723` |
+| macOS Kide, debug | `8d06aa25069660c1b35f114fd29b3bb72d13ca8e21997a142ce24166e8de8294` |
+| Linux FIPS, debug | `bbe92ba3de5b89742dec9c939b10c7d134ce0a2a9247a0812062f003001cca93` |
+| macOS FIPS, Nix package | `dfc08fcfda7a24624d9837b0785471ebfc55cface80bde3e8387afa8f8f30adc` |
+
+The full Rust/native/wasm/reference/browser CI passed at the CLI revision above.
+Later changes are the Python bridge regression and this evidence; no Rust rebuild
+was needed for the real run. An initial namespace firewall denial exposed EPERM
+from UDP send; the bridge fix treats it as a dropped datagram. The final outage
+result uses that fix and keeps the same bridge alive. No unbounded queue or
+additional retry worker was added. Persistent permission failures still mean
+unavailability, not successful delivery.
+
+### Repeat the host run
+
+Use fresh synthetic directories and the exact revisions above. Build with the
+pinned shells, record binary hashes, and configure static mesh peers. On Linux,
+use one rootless UDP bridge per peer as shown below. On macOS, install the pinned
+nix-config package/service with fresh Linux public peers in `hosts/macbook/fips.nix`.
+Its key stays root-owned. The service is dormant until the enable marker exists.
+Before enabling, record routes and generation rollback; after enabling, wait at
+most 35s for `/var/run/kide-fips-acceptance/ready`. Check the actual utun and both
+PF rules. Send fresh local TCP, UDP and ping probes to its own /128 and inspect
+before/after counters, then ping the authenticated Linux peer. A timeout alone
+is not proof. Failure means disable immediately, with no folder listener.
+
+On each host, in its appropriate namespace/terminal, define these commands using
+absolute paths. `ROOT` must be a new directory; `HELPER` is this checkout's script.
+
+```sh
+peer() { python3 "$HELPER" --root "$ROOT" --kide "$KIDE" "$@"; }
+cli() { "$KIDE" -C "$ROOT" "$@"; }
+peer init --revision 7adbe8988d56408a8c526d0681fb163e59303540
+# Linux A/C: MAC_NPUB is the root-owned daemon's public identity.
+peer configure --peer "$MAC_NPUB@127.0.0.1:22121" --grant "$MAC_NPUB"
+# macOS: grant only A; do not grant the mesh-reachable C.
+peer configure --external-fips --self "$MAC_NPUB" --grant "$A_NPUB"
+```
+
+Use the revision actually built in `init` (the measured macOS binary used the
+production-equivalent parent listed above). Start each FIPS daemon and install
+its exact-address guard before `peer start`. Keep the foreground supervisors in
+durable terminals; control them through `peer stop`. Run the following sequence:
+
+1. In a Bash or zsh terminal on A,
+   `peer write prose.txt --text $'one\ntwo\nthree\nfour\nfive\n'`,
+   `peer write binary.bin --hex 0062617365`,
+   `peer write move.txt --text $'move me\n'`,
+   then `peer scan`. Start A and macOS with `peer start`; compare `peer status`.
+   On macOS, `peer write from-mac.txt --text $'Mac to Linux\n'`; require equal roots
+   and file hashes again.
+2. On C, `cli pull "$MAC_NPUB"` must fail. Confirm macOS logged C's actual IPv6
+   source and `peer status` on C contains no folder files.
+3. Stop both supervisors. On A, add a new unique binary marker and `peer scan`.
+   Apply the disposable pack fault operations in
+   [`tools/fips-mesh.py`](../tools/fips-mesh.py) (the `marker`/`saved`/`target` loop),
+   running A with `cli serve` and macOS with `cli pull "$A_NPUB"`. For both faults,
+   require the exact object ID in stderr, unchanged macOS HEAD/file hashes, and
+   no marker file. Stop serving and restore every saved pack/index file before
+   the next fault. After restoration, pull again and verify both folders.
+4. Stop both supervisors and install the namespace-only UDP outage below. Edit
+   prose independently (A changes first line to ONE; macOS last line to FIVE),
+   write binary hex `006c656674` on A and `007269676874` on macOS, run
+   `cli move move.txt moved.txt` on A and edit the old path on macOS; scan both.
+   Restart macOS FIPS with `touch "$HOME/.local/share/kide-fips-acceptance/restart"`,
+   wait for ready to disappear, remove that marker, and wait for a new ready PID
+   with the same npub. Recheck guards, start both Kide supervisors, remove the
+   outage and require equal roots plus preserved content, not merely a successful
+   connection.
+5. While both run, reinstall the outage, write a new file on A, wait 35 seconds,
+   and assert it is absent on macOS. Remove the outage; time until equal roots
+   and files return, without restarting the bridge or peers. `peer verify` on
+   each host must succeed.
+6. `peer stop` on both hosts; stop owned Linux FIPS daemons before their bridges.
+   On macOS, `rm "$HOME/.local/share/kide-fips-acceptance/enabled"`. Allow cleanup
+   to finish, not just removal of ready: verify no owned processes/utun/fd00::/8,
+   own PF rules/token released, prior routes and normal networking intact.
+
+The measured prose inputs included final newlines; preserve those when writing
+the independent edits and checking the merged content.
+
+Run these outage commands **inside A's disposable namespace only** (never the
+host namespace). They deny only the namespace-local encrypted UDP bridge path:
+
+```sh
+nft add table inet outage
+nft add chain inet outage output '{ type filter hook output priority -10; policy accept; }'
+nft add rule inet outage output udp dport '{ 2121, 22121 }' counter drop
+# ... perform the disconnected edits or wait 35s; record the counter ...
+nft list table inet outage
+nft delete table inet outage
+```
 
 ### Prepared host commands
 
@@ -204,16 +341,20 @@ Real socket tests cover both directions across a rootless namespace, rejection
 of a different remote endpoint, namespace re-entry and child cleanup. The
 folder helper tests use the built Kide binary to check private setup, refused
 reuse, external public identity configuration, safe writes and verification.
-These are preparation tests; they do not prove the pending two-machine run.
+These focused tests complement the separately observed two-machine results above.
+The firewall-drop test requires `nft` on PATH and verifies recovery without
+restarting the bridge.
 
 ## Native adapter recommendation
 
-Keep IPv6/TCP for this milestone. The local run exercises Kide's existing ordered
+Keep IPv6/TCP. The real two-machine run exercises Kide's existing ordered
 stream protocol over the actual FIPS daemon and recovers without an adapter
 change. FIPS v0.5.3's [native API design](https://github.com/jmcorgan/fips/blob/f4a5b4a8e61e340e6be7551608109a5c399f8353/docs/design/fips-native-api.md)
 offers key/port-addressed datagrams, not reliable ordered streams. Moving to it
 would require an explicit session design for sequencing, retransmission, duplicate
 suppression, flow control, message size limits, timeout/cancellation and bounded
 send/receive queues, plus conformance and disruption tests. Its experimental API
-and local socket authorization also need review. Avoid adding that second protocol
-before the two-machine baseline and queue-bound acceptance are complete.
+and local socket authorization also need review. The validated TCP baseline
+removes the need for a second protocol to complete this milestone. Reconsider
+native datagrams only for a measured requirement, with that session design and
+its conformance/disruption tests reviewed first.
