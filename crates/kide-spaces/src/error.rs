@@ -48,6 +48,10 @@ pub(crate) fn invalid<T>(msg: impl Into<String>) -> Result<T> {
     Err(Error::Invalid(msg.into()))
 }
 
+pub(crate) fn denied<T>(msg: impl Into<String>) -> Result<T> {
+    Err(Error::Denied(msg.into()))
+}
+
 pub(crate) fn corrupt<T>(msg: impl Into<String>) -> Result<T> {
     Err(Error::Corrupt(msg.into()))
 }
