@@ -258,7 +258,7 @@ pub fn spaces_review_pull<'a>(
             for (path, eid, bytes) in pending_access {
                 match AccessEvent::decode_verified(&bytes) {
                     Ok(ev) if ev.space == space_id => {
-                        if spaces.ingest_access_event(&bytes).is_ok() {
+                        if spaces.ingest_access_event_memory(&bytes).is_ok() {
                             progressed = true;
                         } else {
                             next.push((path, eid, bytes));
@@ -287,7 +287,7 @@ pub fn spaces_review_pull<'a>(
             for (path, sid, bytes) in pending_snaps {
                 match SnapshotRecord::decode_verified(&bytes) {
                     Ok(rec) if rec.space == space_id => {
-                        if spaces.ingest_snapshot(&bytes).is_ok() {
+                        if spaces.ingest_snapshot_memory(&bytes).is_ok() {
                             accepted_snaps.insert(sid, rec);
                             progressed = true;
                         } else {

@@ -40,6 +40,7 @@ impl SpaceResolver for NoResolver {
 pub struct EvaluatedSpace {
     pub id: SpaceId,
     pub owner: IdentityId,
+    pub creator: PeerKey,
     pub is_group: bool,
     pub parent: Option<SpaceId>,
     pub explicit_access: bool,
@@ -319,18 +320,22 @@ fn member_role_in_state(
         if visited.contains(&pid) {
             return None;
         }
-        let raw = resolver.raw_space(&pid)?;
-        let peval = evaluate_space_inner(
-            pid,
-            raw.create,
-            raw.events,
-            resolver,
-            visited,
-            depth + 1,
-            None,
-        )
-        .ok()?;
-        return member_role_in_state(&peval, key, resolver, visited, depth + 1);
+        if let Some(raw) = resolver.raw_space(&pid) {
+            let peval = evaluate_space_inner(
+                pid,
+                raw.create,
+                raw.events,
+                resolver,
+                visited,
+                depth + 1,
+                None,
+            )
+            .ok()?;
+            return member_role_in_state(&peval, key, resolver, visited, depth + 1);
+        }
+        // When a guest peer holds only a child Space (no access to parent),
+        // fall back to trusting the Space's own signed create.event signer as Admin.
+        return (*key == state.creator).then_some(Role::Admin);
     }
     match state.owner {
         IdentityId::Key(owner_key) => (owner_key == *key).then_some(Role::Admin),
@@ -936,6 +941,7 @@ fn fold_subset(
     EvaluatedSpace {
         id: space_id,
         owner,
+        creator: create.signer,
         is_group: create.is_group,
         parent,
         explicit_access,

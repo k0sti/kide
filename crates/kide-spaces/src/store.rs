@@ -199,6 +199,16 @@ impl KideSpaces {
     /// Ingests a signed access event received from another peer, validating
     /// both its signature and causal admin authority before persisting.
     pub fn ingest_access_event(&self, bytes: &[u8]) -> Result<Hash> {
+        self.ingest_access_event_opts(bytes, true)
+    }
+
+    /// Ingests a signed access event into memory only (used by `spaces_review_pull`
+    /// so Kide's `apply` writes the synced file atomically without a disk clash).
+    pub(crate) fn ingest_access_event_memory(&self, bytes: &[u8]) -> Result<Hash> {
+        self.ingest_access_event_opts(bytes, false)
+    }
+
+    fn ingest_access_event_opts(&self, bytes: &[u8], persist_dir: bool) -> Result<Hash> {
         let ev = AccessEvent::decode_verified(bytes)?;
         let id = h(bytes);
         let mut reg = self.write_reg();
@@ -220,12 +230,14 @@ impl KideSpaces {
         stored_mut.events.insert(id, ev);
         stored_mut.event_bytes.insert(id, bytes.to_vec());
         #[cfg(any(unix, windows))]
-        if let Some(dir) = &stored_mut.dir {
+        if persist_dir && let Some(dir) = &stored_mut.dir {
             write_file_atomic(
                 &dir.join(ACCESS_DIR).join(format!("{}.event", id.to_hex())),
                 bytes,
             )?;
         }
+        #[cfg(not(any(unix, windows)))]
+        let _ = persist_dir;
         Ok(id)
     }
 
@@ -263,6 +275,16 @@ impl KideSpaces {
 
     /// Verifies and ingests a signed K1 snapshot record.
     pub fn ingest_snapshot(&self, bytes: &[u8]) -> Result<Hash> {
+        self.ingest_snapshot_opts(bytes, true)
+    }
+
+    /// Ingests a signed snapshot into memory only (used by `spaces_review_pull`
+    /// so Kide's `apply` owns writing the synced file to disk).
+    pub(crate) fn ingest_snapshot_memory(&self, bytes: &[u8]) -> Result<Hash> {
+        self.ingest_snapshot_opts(bytes, false)
+    }
+
+    fn ingest_snapshot_opts(&self, bytes: &[u8], persist_dir: bool) -> Result<Hash> {
         let rec = SnapshotRecord::decode_verified(bytes)?;
         let id = h(bytes);
         let mut reg = self.write_reg();
@@ -285,12 +307,14 @@ impl KideSpaces {
         stored_mut.snapshots.insert(id, rec);
         stored_mut.snapshot_bytes.insert(id, bytes.to_vec());
         #[cfg(any(unix, windows))]
-        if let Some(dir) = &stored_mut.dir {
+        if persist_dir && let Some(dir) = &stored_mut.dir {
             write_file_atomic(
                 &dir.join(SNAPSHOTS_DIR).join(format!("{}.sig", id.to_hex())),
                 bytes,
             )?;
         }
+        #[cfg(not(any(unix, windows)))]
+        let _ = persist_dir;
         Ok(id)
     }
 
