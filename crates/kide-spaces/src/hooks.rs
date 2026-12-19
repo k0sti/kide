@@ -4,15 +4,20 @@
 use crate::dag::{evaluate_access, evaluate_space, verify_snapshot_authorization};
 use crate::format::{AccessEvent, CreateEvent};
 use crate::iface::Spaces;
+#[cfg(any(unix, windows))]
 use crate::store::{KideSpaces, content_tree_hash, is_settings_path};
-use crate::types::{
-    ACCESS_DIR, Actor, CREATE_PATH, SNAPSHOTS_DIR, SigningMode, SnapshotRecord, SpaceId,
-};
+use crate::types::{ACCESS_DIR, Actor, SnapshotRecord, SpaceId};
+#[cfg(any(unix, windows))]
+use crate::types::{CREATE_PATH, SNAPSHOTS_DIR, SigningMode};
 use kide::auth::PeerKey;
 use kide::hash::{Hash, h};
-use kide::iface::{Live, LiveEvents, ObjectStore, Session, Transport};
+#[cfg(any(unix, windows))]
+use kide::iface::ObjectStore;
+use kide::iface::{Live, LiveEvents, Session, Transport};
 use kide::protocol::{Admission, ReadRule};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(any(unix, windows))]
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 /// Predicate determining whether an authenticated peer belongs to a Space's

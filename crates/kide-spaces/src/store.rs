@@ -7,14 +7,17 @@ use crate::dag::{
     EvaluatedSpace, RawSpace, SpaceResolver, evaluate_access, evaluate_space, matches_name,
     verify_snapshot_authorization,
 };
-use crate::error::{Error, Result, corrupt, denied, invalid};
+#[cfg(any(unix, windows))]
+use crate::error::corrupt;
+use crate::error::{Error, Result, denied, invalid};
 use crate::format::{AccessEvent, CreateEvent};
 use crate::iface::Spaces;
 use crate::sync::evaluate_sync;
+#[cfg(any(unix, windows))]
+use crate::types::{ACCESS_DIR, CREATE_PATH, SNAPSHOTS_DIR};
 use crate::types::{
-    ACCESS_DIR, Access, AccessView, Actor, CREATE_PATH, CreateSpace, DeviceSyncNarrowing,
-    EffectiveSync, IdentityId, Role, RuleOp, SETTINGS_DIR, SNAPSHOTS_DIR, SnapshotRecord, SpaceId,
-    SpaceInfo,
+    Access, AccessView, Actor, CreateSpace, DeviceSyncNarrowing, EffectiveSync, IdentityId, Role,
+    RuleOp, SETTINGS_DIR, SnapshotRecord, SpaceId, SpaceInfo,
 };
 use kide::auth::PeerKey;
 use kide::format::manifest::PathEntry;
@@ -204,6 +207,7 @@ impl KideSpaces {
 
     /// Ingests a signed access event into memory only (used by `spaces_review_pull`
     /// so Kide's `apply` writes the synced file atomically without a disk clash).
+    #[cfg(any(unix, windows))]
     pub(crate) fn ingest_access_event_memory(&self, bytes: &[u8]) -> Result<Hash> {
         self.ingest_access_event_opts(bytes, false)
     }
@@ -280,6 +284,7 @@ impl KideSpaces {
 
     /// Ingests a signed snapshot into memory only (used by `spaces_review_pull`
     /// so Kide's `apply` owns writing the synced file to disk).
+    #[cfg(any(unix, windows))]
     pub(crate) fn ingest_snapshot_memory(&self, bytes: &[u8]) -> Result<Hash> {
         self.ingest_snapshot_opts(bytes, false)
     }
