@@ -643,10 +643,17 @@ fn fold_subset(
             RuleOp::AdminRecover { .. } => false,
             _ => false,
         });
-        // Include AdminRecover signed by `key` as an Admin grant in the same antichain.
+        // Include AdminRecover and SetAccessMode(explicit=true) signed by `key`
+        // as Admin grants in the same antichain so flipping to explicit never drops
+        // the admin who flipped it (while still allowing later removal/demotion).
         let mut combined: Vec<Hash> = affecting;
         for id in valid {
-            if matches!(events[id].op, RuleOp::AdminRecover { .. }) && events[id].signer == key {
+            if events[id].signer == key
+                && matches!(
+                    events[id].op,
+                    RuleOp::AdminRecover { .. } | RuleOp::SetAccessMode { explicit: true }
+                )
+            {
                 combined.push(*id);
             }
         }
@@ -682,22 +689,13 @@ fn fold_subset(
                 RuleOp::RoleSet { role: r, .. } => {
                     role = role.min(*r);
                 }
-                RuleOp::AdminRecover { .. } => {
+                RuleOp::AdminRecover { .. } | RuleOp::SetAccessMode { explicit: true } => {
                     role = role.min(Role::Admin);
                 }
                 _ => {}
             }
         }
         members.insert(key, (role, meta));
-    }
-
-    // If flipping explicit=true left no explicit members yet, keep the flipper as Admin.
-    if explicit_access && members.is_empty() {
-        for id in &mode_events {
-            if matches!(events[id].op, RuleOp::SetAccessMode { explicit: true }) {
-                members.insert(events[id].signer, (Role::Admin, BTreeMap::new()));
-            }
-        }
     }
 
     // Concurrent last-admin mutual removal tie-breaker: if explicit_access has 0 admins,
