@@ -268,3 +268,38 @@ The existing public building blocks are `ObjectStore`, `PackStore`,
 `walk` traversal is private; a converter must implement typed legacy traversal
 with the frozen reader, rather than depend on that private module. No additional
 Kide API or dependency is required for the conversion contract above.
+
+## On-demand browser content
+
+Use [contentView](browser/content.mjs) for a small immutable content tree
+served by an application that already authenticates HTTP requests. Create one
+view per account and selected logical path. Use the §2 content writer on the
+server. Its sink can omit objects whose individual IDs the client advertised.
+The server must authorize every selection, including an unchanged root.
+
+```js
+import {contentView} from './browser/content.mjs';
+const selected = contentView();
+const {root, objects} = await fetchAuthorized(path, selected.ids());
+const bytes = await selected.read(root, objects);
+```
+
+The application supplies the transport. Each pair is a lowercase hex ID and
+a Uint8Array. IDs are hints about individual objects, never §4.3 closure
+claims. The view retains only the last successful closure. It limits each
+read to 4 MiB decoded, 8 MiB supplied and 8,192 object visits. A missing
+reference raises NotFound, damaged bytes raise Corrupt and transport errors
+belong to the caller. A newer read or clear fences asynchronous verification.
+Fence transport responses separately before invoking read.
+
+For metadata only, select the directory index. For live reads, reauthorize
+and refresh on application events. To pin an explicitly authorized view,
+store the authorized root and snapshot() pairs together with the account,
+path and grant in a structured-clone store. Restore with read after checking
+the grant. Clear the view and delete pins when access ends. No persistence
+is implicit. Run `node --test crates/kide/browser/content.test.mjs`.
+
+For larger applications with an enrolled device key see
+[kide-web](../kide-web/src/pull.rs). Its WebTransport pull_partial uses a
+client path filter and a matching server scope rule. A path filter alone
+does not restrict what the server pushes or authorize the request.

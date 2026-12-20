@@ -47,6 +47,14 @@ FIPS supplies mesh routing, discovery and network encryption. Kide supplies obje
 
 ## 3. Generic embedding API
 
+### On-demand browser reads
+
+1. **Verified content views.** Ship a small JavaScript reader for one bounded §2 content tree. Verify the §8 roots, missing objects, changed paths, cache retirement and pin revalidation.
+2. **Application adoption.** Start with authorized People and Spaces indexes in Kota. Measure first open, unchanged reopen, changed bytes and revocation. Keep private indexes in memory. Server events refresh open views.
+3. **Larger trees.** Split directories into separately authorized index and content roots. Measure a deep open with unrelated branches absent. Use the existing WebTransport partial walk when both sides support the same path rules. Gate durable pins on explicit permission, storage limits and removal tests.
+
+### Folder readers and history
+
 Already present: immutable object-store views and an opt-in durable committed change feed. Finish examples and integration before inventing replacements.
 
 | Work | Required guarantee |
