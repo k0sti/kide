@@ -161,7 +161,7 @@ fn a_removed_parent_admin_cannot_backdate_into_a_child() {
 }
 
 #[test]
-fn of_admins_who_remove_each_other_the_senior_stays() {
+fn of_admins_who_remove_each_other_the_one_above_stays() {
     for order in [[0, 1], [1, 0]] {
         let (a, b, v) = (signer(1), signer(2), signer(3));
         let sp = KideSpaces::new();
@@ -186,18 +186,19 @@ fn a_space_never_loses_its_last_admin() {
     let (a, b) = (signer(1), signer(2));
     let sp = KideSpaces::new();
     let g = group(&sp, &[&a, &b]);
-    let h0 = sp.apply_rule(&g, 2, add(&signer(9), Role::Viewer), &a);
-    let h0 = h0.unwrap();
+    let c = child(&sp, g, &a);
+    sp.apply_rule(&c, 2, PRIVATE, &a).unwrap();
+    let h0 = sp.apply_rule(&c, 2, add(&b, Role::Admin), &a).unwrap();
     // Each steps down without knowing of the other.
     for k in [&a, &b] {
-        let ev = event(g, &[h0], remove(k), k);
+        let ev = event(c, &[h0], remove(k), k);
         sp.ingest_access_event(&ev).unwrap();
     }
-    assert_eq!(level(&sp, &g, &a), Level::Admin);
-    assert_eq!(level(&sp, &g, &b), Level::None);
+    assert_eq!(level(&sp, &c, &a), Level::Admin);
+    assert_eq!(level(&sp, &c, &b), Level::None);
     for op in [remove(&a), add(&a, Role::Viewer)] {
         assert!(matches!(
-            sp.apply_rule(&g, 5, op, &a),
+            sp.apply_rule(&c, 5, op, &a),
             Err(Error::Denied(_))
         ));
     }

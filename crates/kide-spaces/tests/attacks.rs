@@ -570,7 +570,7 @@ fn a_puppet_locks_no_one_out() {
     }
 }
 
-/// Moved away from a junior admin's reach, who backdates another move.
+/// Moved out of the reach of b, who backdates another move.
 #[test]
 fn a_backdated_move_does_not_win() {
     let (a, b, v) = (signer(1), signer(2), signer(4));
@@ -578,8 +578,8 @@ fn a_backdated_move_does_not_win() {
     let g1 = group(&sp, &[&a], 1);
     sp.apply_rule(&g1, 2, add(&b, Role::Admin), &a).unwrap();
     let g2 = group(&sp, &[&a], 5);
-    // One leaves the senior admin out, the other does not.
-    let (evil, sly) = (group(&sp, &[&b], 9), group(&sp, &[&b, &a], 10));
+    // One leaves the owner out, the other does not.
+    let (evil, sly) = (group(&sp, &[&b], 9), group(&sp, &[&a, &b], 10));
     let c = child(&sp, g1, &a);
     let cx = Heads::from([(g1, heads(&sp, &g1)), (evil, vec![]), (sly, vec![])]);
     for i in 0..3 {
@@ -594,30 +594,14 @@ fn a_backdated_move_does_not_win() {
     sp.apply_rule(&g2, 7, add(&v, Role::Editor), &a).unwrap();
     sp.apply_rule(&c, 8, RuleOp::SetPublic { read_only: false }, &a)
         .unwrap();
-    let out = ev(c, &[], cx.clone(), to(evil), &b);
-    assert!(sp.ingest_access_event(&out.0).is_err());
-    sp.ingest_access_event(&ev(c, &[], cx, to(sly), &b).0)
-        .unwrap();
+    for p in [evil, sly, g1] {
+        let out = ev(c, &[], cx.clone(), to(p), &b);
+        assert!(sp.ingest_access_event(&out.0).is_err());
+    }
     let e = sp.evaluated(&c).unwrap();
-    assert_eq!((e.parent, e.void_events.len()), (Some(g2), 1));
+    assert_eq!((e.parent, e.void_events.len()), (Some(g2), 0));
     assert_eq!(lv(&sp, &c, &b), Ok(Level::None));
     assert_eq!(lv(&sp, &c, &v), Ok(Level::Edit));
-}
-
-/// What an admin did stands when they leave the parent it was moved from.
-#[test]
-fn an_honest_move_stands() {
-    let (a, b, v) = (signer(1), signer(2), signer(4));
-    let sp = KideSpaces::new();
-    let g1 = group(&sp, &[&a, &b], 1);
-    let g2 = group(&sp, &[&a, &b], 5);
-    sp.apply_rule(&g2, 2, add(&v, Role::Viewer), &a).unwrap();
-    let c = child(&sp, g1, &a);
-    let to = RuleOp::SetParent(Some(g2));
-    sp.apply_rule(&c, 6, to, &b).unwrap();
-    sp.apply_rule(&g1, 7, remove(&b), &a).unwrap();
-    assert_eq!(sp.evaluated(&c).unwrap().parent, Some(g2));
-    assert_eq!(lv(&sp, &c, &v), Ok(Level::View));
 }
 
 /// Peers that change a group and Spaces under it at the same time agree in

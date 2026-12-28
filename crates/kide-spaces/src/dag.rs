@@ -1,36 +1,38 @@
 //! Who may do what: checking every access event against the state before it,
-//! settling removals against what the removed key signed at the same time,
 //! inheritance, access levels and snapshot authority.
 //!
 //! An event is **valid** if its signer was an admin at the event's parents,
 //! with any other Space consulted as of the heads the event cites. That
-//! never changes, so removing an admin undoes nothing they did before.
+//! never changes, so removing an admin undoes nothing they did before. Which
+//! valid events have no effect is for `grants` to say.
 //!
-//! A valid event is **void**, without effect, if its signer lost their
-//! authority and nothing shows the event is older than that:
-//! - in one log, an event concurrent with what took its signer's authority:
-//!   their removal, the end of the own member list, or a move to another
-//!   parent. Of admins who do this to each other the senior one stays;
-//! - an event whose authority came from another Space, or whose device was
-//!   removed, unless an event with authority lists it (`seen`) or builds on
-//!   it. A person's removal of their device lists only what that device
-//!   signed, and only while the person has authority.
+//! Signatures do not tell which of two conflicting changes came first, so
+//! rights never depend on it:
+//! - an admin ends only the rights of those they added, directly or through
+//!   others. A group's owner added its first admins, and whoever
+//!   recovers a Space or makes it private is on its list by the rights they
+//!   have above it;
+//! - every Space belongs to a person, by itself or through a group, for good
+//!   (`Eval::owner`). A group and a personal Space always have their owner as
+//!   an admin;
+//! - only the owner moves a Space or drops its own list, and only within what
+//!   belongs to them.
 //!
-//! What depends on void events only falls with them.
-//!
-//! No one takes the rights of a more senior admin: signatures do not tell
-//! which of two conflicting changes came first, so the senior one could
-//! always come back. The founder is the most senior, then who became an
-//! admin earlier; admins of an ancestor Space come before those only on the
-//! Space's own list. The key that owns a personal Space is always its admin.
+//! Who leaves can still sign what they could have
+//! before: that takes a removal by someone above them to stop.
 //!
 //! A Space whose parents lead in a circle, or never end, falls to its owner.
 
 use crate::devices::Devices;
 use crate::error::{Error, Result, denied, invalid};
 use crate::format::{AccessEvent, CreateEvent};
-use crate::log::{Bits, Log};
-use crate::state::{Members, State, Void, fold, makes_private};
+use crate::grants::{
+    Checked, Fact, Hold, Judge, MAX_GRANTS, MAX_HOLDS, Node, Place, Status, View, Wide, demoted,
+    owning, promoted, root,
+};
+use crate::log::Bits;
+use crate::rings::rings;
+use crate::state::{Members, State};
 use crate::types::{
     Access, AccessView, Actor, AuditEntry, GuestGrant, Heads, IdentityId, Level, MemberEntry,
     NameBinding, Role, RuleOp, SigningMode, SnapshotRecord, SpaceId, SpaceInfo, Subject,
@@ -51,13 +53,17 @@ pub const MAX_RESOLUTION_DEPTH: usize = 16;
 /// The most events of one access log.
 pub const MAX_EVENTS: usize = 4096;
 
-/// The most void events kept of one log, and their bytes: a removed admin
-/// and the keys they add may not fill it.
+/// The most void events kept of one log, and their bytes, besides those that
+/// something in force needs: a removed admin and the keys they add may not
+/// fill it.
 pub const MAX_VOID: usize = 512;
 pub const MAX_VOID_BYTES: usize = 16 << 20;
 
-/// How deep checking events of one Space may lead into other Spaces' logs.
-const MAX_NESTING: usize = 64;
+/// How often a Space of a ring is evaluated at most (`Eval::settle`). Any is
+/// right as soon as those it depends on are, unless they contradict one
+/// another in a circle. This does not depend on the length of a log, or who
+/// fills one could keep a removal from being seen.
+const ROUNDS: usize = 64;
 
 /// What an invitation vouches for (`KideSpaces::trust_access`).
 #[derive(Clone, Debug, Default)]
@@ -98,6 +104,8 @@ pub struct EvaluatedSpace {
     pub app_meta: BTreeMap<String, String>,
     /// Held snapshots an admin approved.
     pub approved: BTreeSet<Hash>,
+    /// Where the owner says it goes on (`RuleOp::MovedTo`).
+    pub moved_to: BTreeSet<SpaceId>,
     pub audit: Vec<AuditEntry>,
     pub valid_events: BTreeSet<Hash>,
     /// Valid events without effect: their signer had been removed.
@@ -106,6 +114,22 @@ pub struct EvaluatedSpace {
     pub heads: BTreeSet<Hash>,
     /// What removals in this log let stand, by Space.
     pub seen: Vec<(SpaceId, Hash)>,
+    /// The same, with who says so.
+    pub(crate) lists: Vec<Listing>,
+    /// The grants that no one above ended (`grants::Judge::standing`).
+    pub(crate) standing: BTreeSet<Hash>,
+    /// Its moves and ends of its list in effect (`grants::Judge::changes`).
+    pub(crate) basis: Vec<(Hash, Option<SpaceId>)>,
+}
+
+/// What an event in effect lists of another Space.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Listing {
+    pub space: SpaceId,
+    pub seen: Vec<Hash>,
+    pub signer: PeerKey,
+    /// The grants its signer acted by.
+    pub by: Vec<Hash>,
 }
 
 impl EvaluatedSpace {
@@ -120,6 +144,7 @@ impl EvaluatedSpace {
             public_read: self.public_read,
             everyone_level: self.everyone_level,
             app_meta: self.app_meta.clone(),
+            moved_to: self.moved_to.clone(),
         }
     }
 
@@ -181,14 +206,14 @@ impl<'a> From<&'a EvaluatedSpace> for Policy<'a> {
 
 /// As of when other Spaces are consulted.
 #[derive(Clone, Copy)]
-enum When<'a> {
+pub(crate) enum When<'a> {
     Cited(&'a Heads),
     Now,
 }
 
 /// Another Space's policy, past or current.
 enum Other {
-    Past(Rc<Past>),
+    Past(Rc<View>),
     Now(Arc<EvaluatedSpace>),
 }
 
@@ -201,89 +226,21 @@ impl Other {
     }
 }
 
-#[derive(Clone, Debug)]
-enum Status {
-    Valid,
-    Rejected(String),
-    /// Something it depends on is not here.
-    Pending(String),
-}
-
-/// Where an event's authority came from.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Source {
-    /// The Space's own member list.
-    List,
-    /// The key that owns it.
-    Owner,
-    /// Another Space: the parent as of the event, and whether any ancestor
-    /// counted (`AdminRecover`).
-    Other {
-        parent: Option<SpaceId>,
-        recover: bool,
-    },
-}
-
-/// What an event takes away.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Takes {
-    Nothing,
-    /// One admin's rights.
-    Admin(PeerKey),
-    /// Where rights come from: the own member list ends, or the parent
-    /// changes.
-    Basis,
-}
-
-/// States after events, dropped once every event that cites one has used it.
-type States = Vec<Option<Rc<State>>>;
-
-/// One log and the lasting verdicts on its events. The verdicts are never
-/// borrowed while another Space is consulted: that may lead back here.
-struct Checked<'a> {
-    log: Log<'a>,
-    raw: Raw<'a>,
-    trusted: Bits,
-    status: RefCell<Vec<Option<Status>>>,
-    source: RefCell<Vec<Source>>,
-    takes: RefCell<Vec<Takes>>,
-    after: RefCell<States>,
-}
-
-/// Current policies, and whether each is the same wherever evaluation began.
-type Policies = HashMap<SpaceId, (Arc<EvaluatedSpace>, bool)>;
+/// Current policies.
+type Policies = HashMap<SpaceId, Arc<EvaluatedSpace>>;
 pub(crate) type Cache = Mutex<Policies>;
 
-/// A policy at cited heads.
-struct Past {
-    state: State,
-    void: Void,
+/// What a Space of a ring came to so far; `None`: not evaluated yet.
+type Came = Option<Result<Arc<EvaluatedSpace>>>;
+
+/// The Space whose current policy is being evaluated.
+struct Work {
+    id: SpaceId,
+    /// The Spaces of its ring that it asked for.
+    asked: RefCell<BTreeSet<SpaceId>>,
 }
 
-type Pasts = HashMap<(SpaceId, Vec<Hash>), Rc<Past>>;
-
-/// How `settle` judges.
-#[derive(Clone, Copy)]
-struct Mode<'m> {
-    /// See `cascade`.
-    lenient: bool,
-    /// Judging the whole log by who has authority now, instead of a part of
-    /// it by what its events cite, which gives the same for good.
-    now: Option<Now<'m>>,
-}
-
-#[derive(Clone, Copy)]
-struct Now<'m> {
-    /// Events shown to be older than their signer's loss.
-    stands: &'m Bits,
-    /// Where each event's authority came from, given what is void.
-    source: &'m RefCell<Vec<Source>>,
-}
-
-const PAST: Mode = Mode {
-    lenient: false,
-    now: None,
-};
+type Pasts = HashMap<(SpaceId, Vec<Hash>), Result<Rc<View>>>;
 
 /// One evaluation over a fixed `World`. Current policies go to `cache`.
 pub(crate) struct Eval<'a> {
@@ -291,17 +248,14 @@ pub(crate) struct Eval<'a> {
     cache: &'a Cache,
     logs: RefCell<HashMap<SpaceId, Rc<Checked<'a>>>>,
     past: RefCell<Pasts>,
-    /// Policies met on the way round a circle, for this evaluation only:
-    /// they depend on where it began.
-    provisional: RefCell<HashMap<SpaceId, Arc<EvaluatedSpace>>>,
-    /// Spaces whose current policy is being evaluated.
-    busy: RefCell<Vec<SpaceId>>,
-    nesting: RefCell<usize>,
-    /// A cycle was met, so a result may depend on where evaluation began.
-    cycle: RefCell<bool>,
+    work: RefCell<Option<Work>>,
+    /// The Spaces that depend on that one as it does on them, and it.
+    ring: RefCell<HashMap<SpaceId, Came>>,
+    /// Spaces that cannot be evaluated.
+    failed: RefCell<HashMap<SpaceId, Error>>,
 }
 
-fn is_circle(e: &Error) -> bool {
+pub(crate) fn is_circle(e: &Error) -> bool {
     matches!(e, Error::Invalid(m) if m == CIRCLE)
 }
 
@@ -309,39 +263,11 @@ fn unavailable<T>(what: impl Into<String>) -> Result<T> {
     Err(Error::Unavailable(what.into()))
 }
 
-/// Seniority: how many grants lead back to the founder, then how early.
-type Rank = (usize, usize);
-type Ranks = HashMap<PeerKey, Rank>;
-
-const NO_RANK: Rank = (1 << 20, usize::MAX);
-
-/// The ranks by the events `set`, without void ones: those would make their
-/// signers senior. `entry` ranks who made themselves an admin by right of
-/// another Space.
-fn ranks(create: &CreateEvent, log: &Log, set: &Bits, entry: &dyn Fn(usize) -> Rank) -> Ranks {
-    let mut out = Ranks::new();
-    let founder = |k: &PeerKey| if *k == create.signer { 0 } else { 1 };
-    for (i, k) in create.admins.iter().enumerate() {
-        out.insert(*k, (founder(k), i));
+fn always(space: SpaceId, key: &PeerKey) -> Hold {
+    Hold {
+        node: root(space, key),
+        at: Place::Always,
     }
-    for i in set.iter() {
-        let ev = log.events[i];
-        let by = out.get(&ev.signer).unwrap_or(&NO_RANK).0;
-        let (key, rank) = match &ev.op {
-            RuleOp::MemberAdd { key, role, .. } | RuleOp::RoleSet { key, role }
-                if *role == Role::Admin =>
-            {
-                (*key, by + 1)
-            }
-            RuleOp::AdminRecover { .. } | RuleOp::SetAccessMode { explicit: true } => {
-                out.entry(ev.signer).or_insert_with(|| entry(i));
-                continue;
-            }
-            _ => continue,
-        };
-        out.entry(key).or_insert((rank, i));
-    }
-    out
 }
 
 /// The Spaces whose members are guests of `e`, with their level.
@@ -353,120 +279,37 @@ fn guest_sets(e: &EvaluatedSpace) -> impl Iterator<Item = (SpaceId, Level)> + '_
     })
 }
 
+fn same(a: &Came, b: &Came) -> bool {
+    match (a, b) {
+        (Some(Ok(a)), Some(Ok(b))) => Arc::ptr_eq(a, b) || a == b,
+        _ => a == b,
+    }
+}
+
 /// The group that owns a Space.
 fn group_of(create: &CreateEvent) -> Option<SpaceId> {
     match create.owner {
-        Some(IdentityId::Group(g)) => Some(SpaceId(g)),
-        _ => None,
+        IdentityId::Group(g) => Some(SpaceId(g)),
+        IdentityId::Key(_) => None,
     }
 }
 
-/// The key that owns a personal Space, always an admin of it.
-fn key_owner(create: &CreateEvent) -> Option<PeerKey> {
+/// The Spaces whose present policy that of `raw` may depend on: all it was
+/// ever under. What it only cites, or has as guests, does not matter.
+fn over(raw: &Raw) -> BTreeSet<SpaceId> {
+    let moves = raw.events.values().filter_map(|ev| match ev.op {
+        RuleOp::SetParent(p) => p,
+        _ => None,
+    });
+    let first = raw.create.parent.into_iter().chain(group_of(raw.create));
+    first.chain(moves).collect()
+}
+
+/// The key that owns a group or a personal Space, always an admin of it.
+pub(crate) fn key_owner(create: &CreateEvent) -> Option<PeerKey> {
     match create.owner {
-        Some(IdentityId::Key(k)) => Some(k),
-        _ => None,
-    }
-}
-
-fn takes(before: &State, op: &RuleOp) -> Takes {
-    let key = match op {
-        RuleOp::MemberRemove { key } => key,
-        RuleOp::RoleSet { key, role } | RuleOp::MemberAdd { key, role, .. }
-            if *role != Role::Admin =>
-        {
-            key
-        }
-        RuleOp::SetAccessMode { explicit: false } if before.explicit => return Takes::Basis,
-        RuleOp::SetParent(p) if *p != before.parent => return Takes::Basis,
-        _ => return Takes::Nothing,
-    };
-    match before.is_admin(key) {
-        true => Takes::Admin(*key),
-        false => Takes::Nothing,
-    }
-}
-
-impl<'a> Checked<'a> {
-    fn new(id: SpaceId, raw: Raw<'a>) -> Checked<'a> {
-        let log = Log::build(id, raw.events);
-        let n = log.len();
-        Checked {
-            trusted: log.closure(&raw.trust.heads),
-            log,
-            raw,
-            status: RefCell::new(vec![None; n]),
-            source: RefCell::new(vec![Source::List; n]),
-            takes: RefCell::new(vec![Takes::Nothing; n]),
-            after: RefCell::new(vec![None; n]),
-        }
-    }
-
-    fn takes(&self, i: usize) -> Takes {
-        self.takes.borrow()[i]
-    }
-
-    /// The admin event `i` removed or demoted.
-    fn demotes(&self, i: usize) -> Option<PeerKey> {
-        match self.takes(i) {
-            Takes::Admin(k) => Some(k),
-            _ => None,
-        }
-    }
-
-    /// Whose authority to change access event `i` used, and what of.
-    fn source(&self, i: usize) -> Source {
-        self.source.borrow()[i]
-    }
-
-    /// What the removals among `events` let stand, by Space.
-    fn seen(&self, events: impl Iterator<Item = usize>) -> Vec<(SpaceId, Hash)> {
-        let lists = events.flat_map(|i| self.log.events[i].seen.iter());
-        lists
-            .flat_map(|(s, hs)| hs.iter().map(|h| (*s, *h)))
-            .collect()
-    }
-
-    /// The policy of `set` without `void`. If concurrent removals left no
-    /// admin, the most senior one they removed stays.
-    fn fold(&self, set: &Bits, void: &Void) -> State {
-        let mut s = fold(self.raw.create, &self.log, set, void);
-        if s.explicit && s.admins() == 0 && key_owner(self.raw.create).is_none() {
-            let last: Vec<usize> = set
-                .iter()
-                .filter(|i| !void.all.has(*i) && self.demotes(*i).is_some())
-                .collect();
-            let live = set.minus(&void.all);
-            let ranks = ranks(self.raw.create, &self.log, &live, &|i| (NO_RANK.0, i));
-            let keys = self.log.maximal(&last).into_iter();
-            let keys = keys.filter_map(|i| self.demotes(i));
-            if let Some(k) = keys.min_by_key(|k| (*ranks.get(k).unwrap_or(&NO_RANK), *k)) {
-                Rc::make_mut(&mut s.members).insert(k, (Role::Admin, BTreeMap::new()));
-            }
-        }
-        s
-    }
-
-    /// The state before event `i`, given the states after its parents.
-    fn before(&self, i: usize, after: &mut States, void: &Void) -> Rc<State> {
-        let known = match self.log.parents[i][..] {
-            [] => Some(Rc::new(State::founding(self.raw.create))),
-            // The only event to need it takes it, which saves a copy.
-            [p] if self.log.children[p] == 1 => after[p].take(),
-            [p] => after[p].clone(),
-            _ => None,
-        };
-        known.unwrap_or_else(|| Rc::new(self.fold(&self.log.anc[i], void)))
-    }
-
-    /// The state after event `i`, if an event that cites it will need it.
-    fn put(&self, i: usize, before: Rc<State>) -> Option<Rc<State>> {
-        if self.log.children[i] == 0 {
-            return None;
-        }
-        let mut s = Rc::unwrap_or_clone(before);
-        s.apply(self.raw.create, self.log.ids[i], self.log.events[i]);
-        Some(Rc::new(s))
+        IdentityId::Key(k) => Some(k),
+        IdentityId::Group(_) => None,
     }
 }
 
@@ -477,10 +320,9 @@ impl<'a> Eval<'a> {
             cache,
             logs: RefCell::default(),
             past: RefCell::default(),
-            provisional: RefCell::default(),
-            busy: RefCell::default(),
-            nesting: RefCell::default(),
-            cycle: RefCell::default(),
+            work: RefCell::default(),
+            ring: RefCell::default(),
+            failed: RefCell::default(),
         }
     }
 
@@ -491,7 +333,7 @@ impl<'a> Eval<'a> {
         }
     }
 
-    fn checked(&self, id: SpaceId) -> Result<Rc<Checked<'a>>> {
+    pub(crate) fn checked(&self, id: SpaceId) -> Result<Rc<Checked<'a>>> {
         if let Some(c) = self.logs.borrow().get(&id) {
             return Ok(c.clone());
         }
@@ -501,24 +343,55 @@ impl<'a> Eval<'a> {
     }
 
     /// Gives every event of `set`, which is causally closed, its verdict.
+    /// What an event cites of other Spaces gets its own first, so that no
+    /// verdict leads on to another, however many logs cite one another.
     fn check(&self, id: SpaceId, set: &Bits) -> Result<()> {
         let c = self.checked(id)?;
-        if *self.nesting.borrow() >= MAX_NESTING {
-            return invalid("access events lead through too many Spaces");
-        }
-        *self.nesting.borrow_mut() += 1;
-        for i in set.iter() {
-            if c.status.borrow()[i].is_none() {
-                let s = self.verdict(id, &c, i);
-                c.status.borrow_mut()[i] = Some(s);
+        let open = |c: &Checked, i: usize| c.status.borrow()[i].is_none();
+        let mut todo: Vec<(SpaceId, usize)> = set
+            .iter()
+            .filter(|i| open(&c, *i))
+            .map(|i| (id, i))
+            .collect();
+        todo.reverse();
+        while let Some((s, i)) = todo.last().copied() {
+            let c = self.checked(s)?;
+            if !open(&c, i) {
+                todo.pop();
+                continue;
+            }
+            let waiting = todo.len();
+            let parents = c.log.parents[i].iter().filter(|p| open(&c, **p));
+            todo.extend(parents.map(|p| (s, *p)));
+            for (o, heads) in &c.log.events[i].context {
+                if self.world.raw(o).is_none() {
+                    continue;
+                }
+                let c = self.checked(*o)?;
+                let cited = heads.iter().filter_map(|h| c.log.index.get(h));
+                todo.extend(cited.filter(|k| open(&c, **k)).map(|k| (*o, *k)));
+            }
+            if todo.len() == waiting {
+                let v = self.verdict(s, &c, i);
+                let valid = matches!(v, Status::Valid);
+                c.status.borrow_mut()[i] = Some(v);
+                if valid {
+                    // Not left for later, for the same reason.
+                    self.wide(s, &c, i);
+                    if c.fact(i).basis.is_some() {
+                        for (o, heads) in &c.log.events[i].context {
+                            let _ = self.at(*o, heads);
+                        }
+                    }
+                }
+                todo.pop();
             }
         }
-        *self.nesting.borrow_mut() -= 1;
         Ok(())
     }
 
     /// The verdict on event `i`, whose ancestors have theirs.
-    fn verdict(&self, id: SpaceId, c: &Checked, i: usize) -> Status {
+    fn verdict(&self, id: SpaceId, c: &Checked<'a>, i: usize) -> Status {
         for p in &c.log.parents[i] {
             match &c.status.borrow()[*p] {
                 Some(Status::Valid) => {}
@@ -527,152 +400,59 @@ impl<'a> Eval<'a> {
             }
         }
         let ev = c.log.events[i];
-        // Settled like `at`: or a void event would still take rights away
-        // from who comes after it.
-        let void = match c.log.parents[i].len() {
-            0 | 1 => Ok(Void::none(&c.log)),
-            _ => self.settle(id, c, &c.log.anc[i], Void::none(&c.log), PAST),
+        let before = match c.before(i) {
+            Some(v) => Ok(v),
+            None => self.view(id, c, &c.log.anc[i]).map(Rc::new),
         };
-        let void = match void {
+        if let (Ok(v), [p]) = (&before, &c.log.parents[i][..])
+            && c.log.children[*p] > 1
+        {
+            c.after.borrow_mut()[*p].get_or_insert_with(|| v.clone());
+        }
+        let before = match before {
             Ok(v) => v,
-            Err(_) if c.trusted.has(i) => Void::none(&c.log),
+            Err(_) if c.trusted.has(i) => Rc::new(c.founding()),
             Err(e) => return Status::Pending(e.to_string()),
         };
-        let before = c.before(i, &mut c.after.borrow_mut(), &void);
-        let source = self.authorize(id, &before, ev).and_then(|s| {
-            if let Source::Other { .. } = s {
-                self.not_behind(c, i)?;
-            }
-            if !c.trusted.has(i) {
-                self.outranks(id, c, i, &before)?;
-            }
-            Ok(s)
-        });
-        let source = match source {
-            Ok(s) => s,
-            Err(Error::Unavailable(_)) if c.trusted.has(i) => Source::List,
+        let fact = match self.authorize(id, c, i, &before) {
+            Ok(f) => f,
+            Err(Error::Unavailable(_)) if c.trusted.has(i) => Fact {
+                gives: promoted(ev).map(|k| (k, Rc::new(Node::below(c.log.ids[i], &[])))),
+                parent: before.state.parent,
+                ..Fact::default()
+            },
             Err(Error::Unavailable(m)) => return Status::Pending(m),
             Err(e) => return Status::Rejected(e.to_string()),
         };
-        c.source.borrow_mut()[i] = source;
-        c.takes.borrow_mut()[i] = takes(&before, &ev.op);
-        c.after.borrow_mut()[i] = c.put(i, before);
+        c.learn(i, fact);
+        c.put(i, before);
         Status::Valid
     }
 
-    /// Checks that event `i`, on top of `before`, takes no rights from an
-    /// admin more senior than its signer.
-    fn outranks(&self, id: SpaceId, c: &Checked, i: usize, before: &State) -> Result<()> {
-        let ev = c.log.events[i];
-        let key = match &ev.op {
-            RuleOp::MemberRemove { key }
-            | RuleOp::RoleSet { key, .. }
-            | RuleOp::MemberAdd { key, .. } => Some(key),
-            _ => None,
-        };
-        let takes = takes(before, &ev.op);
-        if let Some(key) = key
-            && self.owns(id, key)?
-            && !matches!(
-                ev.op,
-                RuleOp::MemberAdd {
-                    role: Role::Admin,
-                    ..
-                } | RuleOp::RoleSet {
-                    role: Role::Admin,
-                    ..
-                }
-            )
-        {
-            return denied("the owner of a Space is always its admin");
-        }
-        let when = When::Cited(&ev.context);
-        let after = || {
-            let mut s = before.clone();
-            s.apply(c.raw.create, c.log.ids[i], ev);
-            s
-        };
-        let hit: Vec<PeerKey> = match takes {
-            Takes::Nothing => return Ok(()),
-            Takes::Admin(k) => vec![k],
-            Takes::Basis => {
-                let list = match before.explicit {
-                    true if matches!(ev.op, RuleOp::SetParent(_)) => return Ok(()),
-                    true => before.members.clone(),
-                    false => match self.basis(id, c, i, before.parent) {
-                        Some((_, past)) => past.state.members.clone(),
-                        None => return Ok(()),
-                    },
-                };
-                let after = after();
-                let admins = list.iter().filter(|(_, (r, _))| *r == Role::Admin);
-                let mut out = Vec::new();
-                for (k, _) in admins {
-                    let kept = match self.role(id, &(&after).into(), k, when) {
-                        Err(Error::Denied(_)) => None, // the new parent is not cited
-                        r => r?,
-                    };
-                    if kept != Some(Role::Admin) {
-                        out.push(*k);
-                    }
-                }
-                out
-            }
-        };
-        if hit.iter().all(|k| *k == ev.signer) || self.owns(id, &ev.signer)? {
-            return Ok(());
-        }
-        let ranks = match before.explicit {
-            true => {
-                let void = self.settle(id, c, &c.log.anc[i], Void::none(&c.log), PAST)?;
-                let live = c.log.anc[i].minus(&void.all);
-                let entry = |j: usize| {
-                    let up = self.upstream(id, c, j, c.source(j));
-                    up.unwrap_or((NO_RANK.0, j))
-                };
-                ranks(c.raw.create, &c.log, &live, &entry)
-            }
-            false => match self.basis(id, c, i, before.parent) {
-                Some((ranks, _)) => ranks,
-                None => return Ok(()),
-            },
-        };
-        let rank = |k: &PeerKey| -> Result<(bool, Rank)> {
-            let above = match before.explicit {
-                false => false,
-                true => {
-                    match self.ancestor_admin(before.parent.or(group_of(c.raw.create)), k, when) {
-                        Err(Error::Denied(_)) => false, // cited by no one
-                        r => r?,
-                    }
-                }
-            };
-            Ok((!above, *ranks.get(k).unwrap_or(&NO_RANK)))
-        };
-        let by = rank(&ev.signer)?;
-        for k in hit.iter().filter(|k| **k != ev.signer) {
-            if rank(k)? < by {
-                return denied("only a more senior admin can do this");
-            }
-        }
-        Ok(())
+    /// What the valid events `set`, which is causally closed, add up to for
+    /// good: other Spaces as cited, whatever became of them since.
+    fn view(&self, id: SpaceId, c: &Checked<'a>, set: &Bits) -> Result<View> {
+        Judge::new(self, id, c, set, false)?.view()
     }
 
-    /// Checks that event `i` knows what the events it follows cited of other
-    /// Spaces: someone removed there cannot build on what came after.
-    fn not_behind(&self, c: &Checked, i: usize) -> Result<()> {
-        let cited = &c.log.events[i].context;
-        let earlier = c.log.parents[i].iter().map(|p| &c.log.events[*p].context);
-        for (s, old) in earlier.flatten() {
-            let Some(new) = cited.get(s) else { continue };
+    /// Checks that event `i` knows what the events it follows relied on of
+    /// the Spaces `relies`: someone removed there cannot build on what came
+    /// after.
+    fn not_behind(&self, c: &Checked, i: usize, relies: &[SpaceId]) -> Result<()> {
+        if c.log.parents[i].is_empty() {
+            return Ok(());
+        }
+        for s in relies {
+            let Some(new) = c.log.events[i].context.get(s) else {
+                continue;
+            };
             let log = &self.checked(*s)?.log;
-            let known = log.closure(new);
-            for h in old {
-                match log.index.get(h) {
-                    Some(k) if known.has(*k) => {}
-                    Some(_) => return denied("goes back behind what an earlier event cites"),
-                    None => return unavailable(format!("access event {} is not here", h.to_hex())),
-                }
+            let before = c.relied_before(i, s, log);
+            if let Some(h) = &before.missing {
+                return unavailable(format!("access event {} is not here", h.to_hex()));
+            }
+            if !before.known.minus(&log.closure(new)).is_empty() {
+                return denied("goes back behind what an earlier event cites");
             }
         }
         Ok(())
@@ -697,13 +477,61 @@ impl<'a> Eval<'a> {
         }
     }
 
-    /// Whether the signer of `ev` could create a Space for its owner.
-    /// `Unavailable` if the owning group is not here.
+    /// Checks that what `event` of Space `id` cites is here, in the Spaces
+    /// that are. Without that, what it says could change once the rest comes,
+    /// after others built on it, so it has to wait. A peer that lacks a whole
+    /// Space cannot tell, and may accept what others refuse for good.
+    pub fn cites_known(&self, id: SpaceId, event: &Hash) -> Result<()> {
+        let raw = self.raw(&id)?;
+        for (s, heads) in raw.events.get(event).into_iter().flat_map(|e| &e.context) {
+            if self.world.raw(s).is_none() {
+                continue;
+            }
+            for x in heads {
+                if let Err(Error::Unavailable(m)) = self.allowed(*s, x) {
+                    return unavailable(format!("cites {}: {m}", x.to_hex()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the signer of `ev` could create a Space for its owner there.
+    /// `Unavailable` if the owning group or the parent is not here.
     pub fn check_creator(&self, ev: &CreateEvent) -> Result<()> {
+        let place = self.check_place(ev);
+        match &place {
+            Ok(()) | Err(Error::Unavailable(_)) => self.check_signer(ev).and(place),
+            Err(_) => place,
+        }
+    }
+
+    /// Whether `ev` puts the Space where it may be: under one of the same
+    /// person, and only the owner puts it outside the group it is for.
+    fn check_place(&self, ev: &CreateEvent) -> Result<()> {
+        let Some(p) = ev.parent else {
+            return Ok(());
+        };
+        let owner = match ev.owner {
+            IdentityId::Key(k) => k,
+            IdentityId::Group(g) => self.owner(SpaceId(g))?,
+        };
+        if self.owner(p)? != owner {
+            return denied("the parent belongs to someone else");
+        }
+        let of = group_of(ev);
+        let inside = Some(p) == of || group_of(self.raw(&p)?.create) == of;
+        match ev.signer == owner || inside {
+            true => Ok(()),
+            false => denied("only the owner puts a Space outside its group"),
+        }
+    }
+
+    /// Whether the signer of `ev` is its owner, or was an admin of that group.
+    pub fn check_signer(&self, ev: &CreateEvent) -> Result<()> {
         let ok = match ev.owner {
-            None => true, // a group's founders sign for themselves
-            Some(IdentityId::Key(k)) => ev.signer == k,
-            Some(IdentityId::Group(g)) => {
+            IdentityId::Key(k) => ev.signer == k,
+            IdentityId::Group(g) => {
                 let when = When::Cited(&ev.context);
                 let group = self.other(SpaceId(g), when)?;
                 self.role(SpaceId(g), &group.policy(), &ev.signer, when)? == Some(Role::Admin)
@@ -715,8 +543,11 @@ impl<'a> Eval<'a> {
         }
     }
 
-    /// Whether `ev` was allowed on top of `before`, and by whose word.
-    fn authorize(&self, id: SpaceId, before: &State, ev: &AccessEvent) -> Result<Source> {
+    /// Whether event `i` was allowed on top of `before`, by which grants of
+    /// its signer, and what it gives.
+    fn authorize(&self, id: SpaceId, c: &Checked, i: usize, before: &View) -> Result<Fact> {
+        let ev = c.log.events[i];
+        let state = &before.state;
         if let Some(d) = &ev.device {
             match self.world.devices().listed(&ev.signer, d) {
                 None => return unavailable("the signing device is on no list here"),
@@ -727,42 +558,288 @@ impl<'a> Eval<'a> {
             }
         }
         let when = When::Cited(&ev.context);
-        if let RuleOp::AdminRecover { .. } = ev.op {
-            return match self.ancestor_admin(before.parent, &ev.signer, when)? {
-                true => Ok(Source::Other {
-                    parent: before.parent,
-                    recover: true,
-                }),
-                false => denied("admin_recover needs an admin of an ancestor Space"),
+        let listed = before.holds.get(&ev.signer).map_or(&[][..], |h| h);
+        let recovers = matches!(ev.op, RuleOp::AdminRecover { .. });
+        let moves = matches!(
+            ev.op,
+            RuleOp::SetParent(_) | RuleOp::MovedTo(_) | RuleOp::SetAccessMode { explicit: false }
+        );
+        let (by, relies) = if moves {
+            let Some(right) = self.owners_right(id, &ev.signer)? else {
+                return denied("only its owner moves or opens a Space");
             };
+            (vec![right], ev.context.keys().copied().collect())
+        } else if self.owns(id, &ev.signer)? {
+            (vec![always(id, &ev.signer)], Vec::new())
+        } else if state.explicit && !recovers {
+            (listed.to_vec(), Vec::new())
+        } else {
+            self.above(id, state.parent, &ev.signer, when, recovers)?
+        };
+        if by.is_empty() {
+            return denied(match recovers {
+                true => "admin_recover needs an admin of an ancestor Space",
+                false => "the signer was not an admin",
+            });
         }
-        if self.role(id, &before.into(), &ev.signer, when)? != Some(Role::Admin) {
-            return denied("the signer was not an admin");
-        }
-        let demotes = matches!(takes(before, &ev.op), Takes::Admin(_));
-        let owner = key_owner(self.raw(&id)?.create);
-        if before.explicit && demotes && before.admins() == 1 && owner.is_none() {
-            return denied("cannot remove or demote the last admin");
-        }
+        let mut fact = Fact {
+            parent: state.parent,
+            ..Fact::default()
+        };
         match &ev.op {
             RuleOp::SetParent(Some(p)) if *p == id => {
                 return denied("a Space cannot be its own parent");
             }
+            RuleOp::MovedTo(to) if *to == id => {
+                return denied("a Space cannot move to itself");
+            }
+            RuleOp::SetParent(Some(p)) => self.same_tree(id, *p)?,
             RuleOp::SetEveryone { level, .. }
-                if *level > Level::View && before.signing == SigningMode::Signed =>
+                if *level > Level::View && state.signing == SigningMode::Signed =>
             {
                 return denied("Everyone can only view a signed Space");
             }
             _ => {}
         }
-        Ok(match before.explicit {
-            _ if self.owns(id, &ev.signer)? => Source::Owner,
-            true => Source::List,
-            false => Source::Other {
-                parent: before.parent,
-                recover: false,
-            },
-        })
+        fact.basis = match ev.op {
+            RuleOp::SetParent(p) => (p != state.parent).then_some(p),
+            // A group keeps its list.
+            RuleOp::SetAccessMode { explicit: false } => {
+                (state.explicit && !c.raw.create.is_group).then_some(state.parent)
+            }
+            _ => None,
+        };
+        self.not_behind(c, i, &relies)?;
+        fact.by = by;
+        fact.relies = relies;
+        if let Some(key) = demoted(&ev.op) {
+            fact.ended = self.may_end(id, c, i, before, &fact, key)?;
+        }
+        if let Some(key) = promoted(ev) {
+            let node = Node::below(c.log.ids[i], &fact.by);
+            let theirs = before.holds.get(&key).map_or(&[][..], |h| h);
+            // One that falls whenever one they hold does adds nothing.
+            let same = |h: &Hold| h.node.is_root() || h.node.ways == node.ways;
+            let own = |b: &Hold| theirs.iter().any(|h| h.node.id == b.node.id);
+            let full =
+                theirs.len() >= MAX_HOLDS && theirs.iter().any(|h| h.node.depth <= node.depth);
+            if theirs.iter().any(same) || fact.by.iter().all(own) || full {
+                return Ok(fact);
+            }
+            if node.depth > MAX_GRANTS {
+                return denied("too many admins added one by another");
+            }
+            fact.gives = Some((key, Rc::new(node)));
+        }
+        Ok(fact)
+    }
+
+    /// Checks that event `i`, by the grants in `fact`, may end the rights of
+    /// `key`, if they are an admin, and returns the grants it ends.
+    fn may_end(
+        &self,
+        id: SpaceId,
+        c: &Checked,
+        i: usize,
+        before: &View,
+        fact: &Fact,
+        key: &PeerKey,
+    ) -> Result<Vec<Hash>> {
+        if self.owns(id, key)? {
+            return denied("the owner of a Space is always its admin");
+        }
+        let Some(theirs) = before.holds.get(key) else {
+            return Ok(Vec::new());
+        };
+        let owned = key_owner(c.raw.create).is_some();
+        if before.state.explicit && before.holds.len() == 1 && !owned {
+            return denied("cannot remove or demote the last admin");
+        }
+        let ev = c.log.events[i];
+        if *key == ev.signer {
+            return Ok(Vec::new());
+        }
+        let ended = theirs.iter().map(|h| h.node.id).collect();
+        if self.owns(id, &ev.signer)? {
+            return Ok(ended);
+        }
+        let ends = |by: &[Hold]| {
+            let mut has = |n: &Hash| Ok(by.iter().any(|b| b.node.id == *n));
+            theirs
+                .iter()
+                .all(|h| matches!(h.node.under(&mut has), Ok(true)))
+        };
+        if ends(&fact.by) {
+            return Ok(ended);
+        }
+        let wide = self.wide_from(id, c, i, before.state.parent);
+        let mut by = wide.holds.clone();
+        by.extend(fact.by.iter().cloned());
+        match ends(&by) {
+            true => Ok(ended),
+            false if wide.missing => unavailable("the signer's rights above are not known here"),
+            false => {
+                denied("only an admin who added them, directly or through others, can do this")
+            }
+        }
+    }
+
+    /// The grants that `key` holds in the Spaces above `id`, from `parent`
+    /// on, and the Spaces asked. Without `all` only in those `id` inherits
+    /// from.
+    pub(crate) fn above(
+        &self,
+        id: SpaceId,
+        parent: Option<SpaceId>,
+        key: &PeerKey,
+        when: When,
+        all: bool,
+    ) -> Result<(Vec<Hold>, Vec<SpaceId>)> {
+        let (mut out, mut asked) = (Vec::new(), Vec::new());
+        self.gather(id, parent, key, when, all, &mut out, &mut |s| {
+            asked.push(s);
+            Ok(())
+        })?;
+        Ok((out, asked))
+    }
+
+    /// As `above`, into `out`, which keeps what came before an error. `ask`
+    /// may refuse a Space.
+    #[allow(clippy::too_many_arguments)]
+    fn gather(
+        &self,
+        id: SpaceId,
+        parent: Option<SpaceId>,
+        key: &PeerKey,
+        when: When,
+        all: bool,
+        out: &mut Vec<Hold>,
+        ask: &mut dyn FnMut(SpaceId) -> Result<()>,
+    ) -> Result<()> {
+        self.climb(id, parent, when, &mut |s, at| {
+            ask(s)?;
+            let Other::Past(v) = at else {
+                return Ok(Some(()));
+            };
+            let at = Place::There(s);
+            let owns = self.owns(s, key)?;
+            if owns {
+                let node = root(s, key);
+                out.push(Hold { node, at });
+            }
+            if v.state.explicit {
+                let holds = v.holds.get(key).into_iter().flatten();
+                let node = |h: &Hold| h.node.clone();
+                out.extend(holds.map(|h| Hold { node: node(h), at }));
+            }
+            Ok((!all && (owns || v.state.explicit)).then_some(()))
+        })?;
+        Ok(())
+    }
+
+    /// The Spaces from `parent` of `id` up to `to`, as cited.
+    pub(crate) fn way(
+        &self,
+        id: SpaceId,
+        parent: Option<SpaceId>,
+        cited: &Heads,
+        to: SpaceId,
+    ) -> Result<Vec<SpaceId>> {
+        let mut out = Vec::new();
+        self.climb(id, parent, When::Cited(cited), &mut |s, _| {
+            out.push(s);
+            Ok((s == to).then_some(()))
+        })?;
+        Ok(out)
+    }
+
+    /// Whether `key` is an admin of `id`, which is `e` now; with `all`, also
+    /// of any Space above.
+    pub(crate) fn admin_of(
+        &self,
+        id: SpaceId,
+        e: &EvaluatedSpace,
+        key: &PeerKey,
+        all: bool,
+    ) -> Result<bool> {
+        Ok(
+            self.role(id, &e.into(), key, When::Now)? == Some(Role::Admin)
+                || all && self.ancestor_admin(id, e.parent, key, When::Now)?,
+        )
+    }
+
+    /// Whether `key` is an admin above `id`: of what it inherits from, or
+    /// with `all` of any Space.
+    pub(crate) fn admin_above(
+        &self,
+        id: SpaceId,
+        parent: Option<SpaceId>,
+        key: &PeerKey,
+        when: When,
+        all: bool,
+    ) -> Result<bool> {
+        match all {
+            true => self.ancestor_admin(id, parent, key, when),
+            false => Ok(self.inherited(id, parent, key, when)? == Some(Role::Admin)),
+        }
+    }
+
+    /// The grants above `id` that the signer of its event `i` had, as the
+    /// event cites them. A false citation only costs its signer rights.
+    pub(crate) fn wide(&self, id: SpaceId, c: &Checked, i: usize) -> Rc<Wide> {
+        self.wide_from(id, c, i, c.fact(i).parent)
+    }
+
+    fn wide_from(&self, id: SpaceId, c: &Checked, i: usize, parent: Option<SpaceId>) -> Rc<Wide> {
+        if let Some(known) = c.wide.borrow().get(&i) {
+            return known.clone();
+        }
+        let ev = c.log.events[i];
+        let when = When::Cited(&ev.context);
+        let mut holds = Vec::new();
+        let mut ask = |s| self.not_behind(c, i, &[s]);
+        let found = self.gather(id, parent, &ev.signer, when, true, &mut holds, &mut ask);
+        let wide = Rc::new(Wide {
+            holds,
+            missing: !matches!(found, Ok(()) | Err(Error::Denied(_) | Error::Invalid(_))),
+        });
+        c.wide.borrow_mut().insert(i, wide.clone());
+        wide
+    }
+
+    /// The person who owns `id`, or the group it belongs to. That never
+    /// changes. `Unavailable` if the group is not here.
+    pub(crate) fn owner(&self, id: SpaceId) -> Result<PeerKey> {
+        let mut at = id;
+        for _ in 0..=MAX_RESOLUTION_DEPTH {
+            match self.raw(&at)?.create.owner {
+                IdentityId::Key(k) => return Ok(k),
+                IdentityId::Group(g) => at = SpaceId(g),
+            }
+        }
+        invalid("a Space owned by no one")
+    }
+
+    /// The right by which `key` may move `id` or drop its own list, if they
+    /// own it.
+    fn owners_right(&self, id: SpaceId, key: &PeerKey) -> Result<Option<Hold>> {
+        if self.owner(id)? != *key {
+            return Ok(None);
+        }
+        let at = group_of(self.raw(&id)?.create);
+        Ok(Some(Hold {
+            node: root(at.unwrap_or(id), key),
+            at: Place::Always,
+        }))
+    }
+
+    /// Checks that `parent` belongs to the owner of `id`: a tree of Spaces
+    /// has one owner.
+    fn same_tree(&self, id: SpaceId, parent: SpaceId) -> Result<()> {
+        match self.owner(parent)? == self.owner(id)? {
+            true => Ok(()),
+            false => denied("the parent belongs to someone else"),
+        }
     }
 
     /// `id`'s policy as of `when`.
@@ -778,11 +855,17 @@ impl<'a> Eval<'a> {
     }
 
     /// The policy of `id` at `heads`.
-    fn at(&self, id: SpaceId, heads: &[Hash]) -> Result<Rc<Past>> {
+    fn at(&self, id: SpaceId, heads: &[Hash]) -> Result<Rc<View>> {
         let key = (id, heads.to_vec());
-        if let Some(s) = self.past.borrow().get(&key) {
-            return Ok(s.clone());
+        if let Some(known) = self.past.borrow().get(&key) {
+            return known.clone();
         }
+        let v = self.view_at(id, heads);
+        self.past.borrow_mut().insert(key, v.clone());
+        v
+    }
+
+    fn view_at(&self, id: SpaceId, heads: &[Hash]) -> Result<Rc<View>> {
         let c = self.checked(id)?;
         if let Some(h) = heads.iter().find(|h| !c.log.index.contains_key(h)) {
             return unavailable(format!("access event {} is not here", h.to_hex()));
@@ -796,13 +879,7 @@ impl<'a> Eval<'a> {
                 _ => return unavailable("cites an event that cannot be checked yet"),
             }
         }
-        let void = self.settle(id, &c, &set, Void::none(&c.log), PAST)?;
-        let s = Rc::new(Past {
-            state: c.fold(&set, &void),
-            void,
-        });
-        self.past.borrow_mut().insert(key, s.clone());
-        Ok(s)
+        self.view(id, &c, &set).map(Rc::new)
     }
 
     /// `key`'s role under policy `p` of Space `id`.
@@ -816,347 +893,97 @@ impl<'a> Eval<'a> {
         self.inherited(id, p.parent, key, when)
     }
 
-    /// Whether `id` is a personal Space of `key`.
-    fn owns(&self, id: SpaceId, key: &PeerKey) -> Result<bool> {
+    /// Whether `id` is a personal Space or a group of `key`.
+    pub(crate) fn owns(&self, id: SpaceId, key: &PeerKey) -> Result<bool> {
         Ok(key_owner(self.raw(&id)?.create) == Some(*key))
+    }
+
+    /// `grants::owning` of Space `id`.
+    pub(crate) fn owning(&self, id: SpaceId) -> Result<Option<Hash>> {
+        Ok(owning(id, self.raw(&id)?.create))
+    }
+
+    /// Shows `see` the Spaces above `id`, from `parent` on, until it returns
+    /// something. Where no parent is set the owning group follows; also in
+    /// the end where the parents lead in a circle or never end.
+    fn climb<T>(
+        &self,
+        id: SpaceId,
+        parent: Option<SpaceId>,
+        when: When,
+        see: &mut dyn FnMut(SpaceId, &Other) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let group = group_of(self.raw(&id)?.create);
+        let mut path = vec![id];
+        let mut next = parent.or(group);
+        while let Some(s) = next {
+            let other = match path.contains(&s) || path.len() > MAX_RESOLUTION_DEPTH {
+                true => None,
+                false => match self.other(s, when) {
+                    Err(e) if is_circle(&e) => None,
+                    other => Some(other?),
+                },
+            };
+            let Some(other) = other else {
+                let group = match group.filter(|g| !path.contains(g)) {
+                    Some(g) => self.other(g, when).map(|o| (g, o)),
+                    None => return Ok(None),
+                };
+                return match group {
+                    Ok((g, other)) => see(g, &other),
+                    Err(e) if is_circle(&e) => Ok(None),
+                    Err(e) => Err(e),
+                };
+            };
+            if let Some(out) = see(s, &other)? {
+                return Ok(Some(out));
+            }
+            path.push(s);
+            next = other.policy().parent.or(group_of(self.raw(&s)?.create));
+        }
+        Ok(None)
     }
 
     /// `key`'s role in what a Space without its own list inherits from.
     fn inherited(
         &self,
         id: SpaceId,
-        mut parent: Option<SpaceId>,
+        parent: Option<SpaceId>,
         key: &PeerKey,
         when: When,
     ) -> Result<Option<Role>> {
         if self.owns(id, key)? {
             return Ok(Some(Role::Admin));
         }
-        let mut path = vec![id];
-        let mut at = id;
-        loop {
-            let from = match (parent, self.raw(&at)?.create.owner) {
-                (Some(p), _) => p,
-                (None, Some(IdentityId::Key(k))) => return Ok((k == *key).then_some(Role::Admin)),
-                (None, Some(IdentityId::Group(g))) => SpaceId(g),
-                (None, None) => return Ok(None),
-            };
-            if path.contains(&from) || path.len() > MAX_RESOLUTION_DEPTH {
-                return self.owner_role(id, key, when);
+        let role = self.climb(id, parent, when, &mut |s, at| {
+            if self.owns(s, key)? {
+                return Ok(Some(Some(Role::Admin)));
             }
-            let other = match self.other(from, when) {
-                Err(e) if is_circle(&e) => return self.owner_role(id, key, when),
-                other => other?,
-            };
-            let policy = other.policy();
-            if self.owns(from, key)? {
-                return Ok(Some(Role::Admin));
-            }
-            if policy.own_list {
-                return Ok(policy.members.get(key).map(|(r, _)| *r));
-            }
-            path.push(from);
-            (at, parent) = (from, policy.parent);
-        }
+            let policy = at.policy();
+            let role = policy.members.get(key).map(|(r, _)| *r);
+            Ok(policy.own_list.then_some(role))
+        })?;
+        Ok(role.flatten())
     }
 
-    /// `key`'s role in the owner of `id`.
-    fn owner_role(&self, id: SpaceId, key: &PeerKey, when: When) -> Result<Option<Role>> {
-        match self.raw(&id)?.create.owner {
-            Some(IdentityId::Key(k)) => Ok((k == *key).then_some(Role::Admin)),
-            Some(IdentityId::Group(g)) => {
-                let group = self.other(SpaceId(g), when)?;
-                Ok(group.policy().members.get(key).map(|(r, _)| *r))
-            }
-            None => Ok(None),
-        }
-    }
-
+    /// Whether `key` is an admin of any Space above `id`.
     fn ancestor_admin(
         &self,
-        mut parent: Option<SpaceId>,
-        key: &PeerKey,
-        when: When,
-    ) -> Result<bool> {
-        let mut path = Vec::new();
-        while let Some(p) = parent
-            && !path.contains(&p)
-            && path.len() <= MAX_RESOLUTION_DEPTH
-        {
-            let other = match self.other(p, when) {
-                Err(e) if is_circle(&e) => return Ok(false),
-                other => other?,
-            };
-            let policy = other.policy();
-            if self.role(p, &policy, key, when)? == Some(Role::Admin) {
-                return Ok(true);
-            }
-            path.push(p);
-            parent = policy.parent;
-        }
-        Ok(false)
-    }
-
-    /// Whether `key` could still change access under policy `p` of `id`, the
-    /// way `source` says.
-    fn keeps(
-        &self,
         id: SpaceId,
-        p: &Policy,
-        key: &PeerKey,
-        source: Source,
-        when: When,
-    ) -> Result<bool> {
-        match source {
-            Source::Other { recover: true, .. } => self.ancestor_admin(p.parent, key, when),
-            _ => Ok(self.role(id, p, key, when)? == Some(Role::Admin)),
-        }
-    }
-
-    /// The rank event `i` has by right of the key or Space its signer's
-    /// authority came from: its place in this log is the signer's choice.
-    fn upstream(&self, id: SpaceId, c: &Checked, i: usize, source: Source) -> Option<Rank> {
-        let parent = match source {
-            Source::List => return None,
-            Source::Owner => return Some((0, 0)),
-            Source::Other { parent, .. } => parent,
-        };
-        let (ranks, _) = self.basis(id, c, i, parent)?;
-        ranks.get(&c.log.events[i].signer).copied()
-    }
-
-    /// The first member list above `id`, from `parent` on, as event `i`
-    /// cites it, with the ranks there.
-    fn basis(
-        &self,
-        id: SpaceId,
-        c: &Checked,
-        i: usize,
         parent: Option<SpaceId>,
-    ) -> Option<(Ranks, Rc<Past>)> {
-        let ev = c.log.events[i];
-        let mut path = vec![id];
-        let mut next = parent.or(group_of(c.raw.create));
-        while let Some(s) = next
-            && !path.contains(&s)
-            && let Some(heads) = ev.context.get(&s)
-            && let (Ok(from), Ok(past)) = (self.checked(s), self.at(s, heads))
-        {
-            if past.state.explicit {
-                let live = from.log.closure(heads).minus(&past.void.all);
-                let entry = |i| (NO_RANK.0, i);
-                return Some((ranks(from.raw.create, &from.log, &live, &entry), past));
-            }
-            path.push(s);
-            next = past.state.parent.or(group_of(from.raw.create));
-        }
-        None
+        key: &PeerKey,
+        when: When,
+    ) -> Result<bool> {
+        let found = self.climb(id, parent, when, &mut |s, at| {
+            let policy = at.policy();
+            let on_list =
+                policy.own_list && matches!(policy.members.get(key), Some((Role::Admin, _)));
+            Ok((on_list || self.owns(s, key)?).then_some(()))
+        })?;
+        Ok(found.is_some())
     }
 
-    /// The void events of the valid `set`, starting from `void`: what takes
-    /// authority away, in order of the signers' seniority, each voiding what
-    /// those it hits signed at the same time, other than such events that
-    /// already stand.
-    fn settle(&self, id: SpaceId, c: &Checked, set: &Bits, void: Void, mode: Mode) -> Result<Void> {
-        let mut void = self.cascade(id, c, set, void, mode)?;
-        let taking = set.iter().filter(|i| c.takes(*i) != Takes::Nothing);
-        let mut taking: Vec<usize> = taking.collect();
-        let mut standing = c.log.none();
-        let mut sorted = false;
-        while !taking.is_empty() {
-            if !sorted {
-                let source = |i: usize| match mode.now {
-                    Some(now) => now.source.borrow()[i],
-                    None => c.source(i),
-                };
-                let up = |i: usize| self.upstream(id, c, i, source(i));
-                let entry = |i: usize| up(i).unwrap_or((NO_RANK.0, i));
-                let live = set.minus(&void.all);
-                taking.retain(|i| live.has(*i));
-                let own = ranks(c.raw.create, &c.log, &live, &entry);
-                let own = |i: &usize| own.get(&c.log.events[*i].signer).copied();
-                taking.sort_by_cached_key(|i| {
-                    let rank = up(*i).or_else(|| own(i)).unwrap_or(NO_RANK);
-                    std::cmp::Reverse((rank, *i))
-                });
-                sorted = true;
-            }
-            let Some(r) = taking.pop() else { break };
-            standing.set(r);
-            let mut more = false;
-            for i in self.hit(id, c, set, &void, &standing, r, mode)? {
-                if !standing.has(i) && void.all.set(i) {
-                    void.shut.set(i);
-                    more = true;
-                }
-            }
-            if more {
-                void = self.cascade(id, c, set, void, mode)?;
-                sorted = false; // what is void ranks no one
-            }
-        }
-        Ok(void)
-    }
-
-    /// The events concurrent with `r` whose signers lost their authority by
-    /// it.
-    #[allow(clippy::too_many_arguments)]
-    fn hit(
-        &self,
-        id: SpaceId,
-        c: &Checked,
-        set: &Bits,
-        void: &Void,
-        standing: &Bits,
-        r: usize,
-        mode: Mode,
-    ) -> Result<Vec<usize>> {
-        let by = &c.log.events[r].signer;
-        let others = set.iter().filter(|i| c.log.concurrent(r, *i));
-        if let Some(key) = c.demotes(r) {
-            return Ok(others.filter(|i| c.log.events[*i].signer == key).collect());
-        }
-        let others: Vec<usize> = others.collect();
-        let mut states = vec![c.fold(&c.log.closure([&c.log.ids[r]]), void)];
-        let when = match mode.now {
-            None => When::Cited(&c.log.events[r].context),
-            Some(_) => {
-                // Also by the present policy, without what is in question.
-                let mut rest = void.clone();
-                others.iter().filter(|i| !standing.has(**i)).for_each(|i| {
-                    rest.all.set(*i);
-                });
-                states.push(c.fold(set, &rest));
-                When::Now
-            }
-        };
-        let moves = matches!(c.log.events[r].op, RuleOp::SetParent(_));
-        let mut known: HashMap<(PeerKey, bool), bool> = HashMap::new();
-        let mut out = Vec::new();
-        for i in others {
-            let source = match mode.now {
-                Some(now) => now.source.borrow()[i],
-                None => c.source(i),
-            };
-            let signer = &c.log.events[i].signer;
-            let skip = match mode.now {
-                Some(now) => now.stands.has(i),
-                None => signer == by,
-            };
-            // A new parent does not touch the Space's own list.
-            if skip || void.all.has(i) || moves && source == Source::List {
-                continue;
-            }
-            let recover = matches!(source, Source::Other { recover: true, .. });
-            let kept = match known.get(&(*signer, recover)) {
-                Some(k) => *k,
-                None => {
-                    let mut kept = false;
-                    for s in &states {
-                        kept = kept
-                            || match self.keeps(id, &s.into(), signer, source, when) {
-                                Err(Error::Unavailable(_)) if c.trusted.has(i) => true,
-                                // It does not cite that Space.
-                                Err(Error::Denied(_)) => false,
-                                kept => kept?,
-                            };
-                    }
-                    known.insert((*signer, recover), kept);
-                    kept
-                }
-            };
-            if !kept {
-                out.push(i);
-            }
-        }
-        Ok(out)
-    }
-
-    /// Adds to `void` every event of `set` that was allowed only because of
-    /// void ones. `lenient`: an event counts if its signer has authority
-    /// now, even where a void event had given the Space its own list.
-    fn cascade(
-        &self,
-        id: SpaceId,
-        c: &Checked,
-        set: &Bits,
-        mut void: Void,
-        mode: Mode,
-    ) -> Result<Void> {
-        if void.all.is_empty() {
-            return Ok(void);
-        }
-        let mut after: States = vec![None; c.log.len()];
-        for i in set.iter() {
-            let before = c.before(i, &mut after, &void);
-            let ev = c.log.events[i];
-            if !void.all.has(i) {
-                let ok = match self.authorize(id, &before, ev) {
-                    Ok(source) => {
-                        if let Some(now) = mode.now {
-                            now.source.borrow_mut()[i] = source;
-                        }
-                        true
-                    }
-                    Err(Error::Unavailable(_)) => c.trusted.has(i),
-                    Err(_) if mode.lenient => {
-                        let now = self.inherited(id, before.parent, &ev.signer, When::Now);
-                        now == Ok(Some(Role::Admin))
-                    }
-                    Err(_) => false,
-                };
-                if !ok {
-                    void.all.set(i);
-                }
-            }
-            after[i] = match void.all.has(i) {
-                false => c.put(i, before),
-                true if void.shut.has(i) && makes_private(ev) && !before.explicit => {
-                    let mut s = Rc::unwrap_or_clone(before);
-                    s.explicit = true;
-                    Some(Rc::new(s))
-                }
-                true => Some(before),
-            };
-        }
-        Ok(void)
-    }
-
-    /// Valid events whose signer lost, since, an authority this log does not
-    /// decide: in another Space, or only by their device's removal.
-    fn suspects(
-        &self,
-        id: SpaceId,
-        c: &Checked,
-        set: &Bits,
-        source: &[Source],
-    ) -> Result<(Bits, Bits)> {
-        let (mut lost, mut gone) = (c.log.none(), c.log.none());
-        for i in set.iter() {
-            let ev = c.log.events[i];
-            let still = match source[i] {
-                Source::List | Source::Owner => Ok(true),
-                Source::Other { parent, recover } => match recover {
-                    true => self.ancestor_admin(parent, &ev.signer, When::Now),
-                    false => self
-                        .inherited(id, parent, &ev.signer, When::Now)
-                        .map(|r| r == Some(Role::Admin)),
-                },
-            };
-            let still = match still {
-                Err(Error::Unavailable(_)) if c.trusted.has(i) => true,
-                still => still?,
-            };
-            if !still {
-                lost.set(i);
-            } else if self.device_gone(&ev.signer, ev.device.as_ref()) {
-                gone.set(i);
-            }
-        }
-        Ok((lost, gone))
-    }
-
-    fn device_gone(&self, person: &PeerKey, device: Option<&PeerKey>) -> bool {
+    pub(crate) fn device_gone(&self, person: &PeerKey, device: Option<&PeerKey>) -> bool {
         device.is_some_and(|d| {
             let known = self.world.devices().of(person, d);
             known.is_none_or(|d| d.removed)
@@ -1179,108 +1006,102 @@ impl<'a> Eval<'a> {
         Ok(out)
     }
 
-    /// The void events of the whole log `set`.
-    fn void(&self, id: SpaceId, c: &Checked, set: &Bits) -> Result<Void> {
-        let (mut lost, mut gone) = self.suspects(id, c, set, &c.source.borrow())?;
-        loop {
-            let mut stands = self.listed_on_removal(id, c, &gone);
-            let source = RefCell::new(Vec::new());
-            let settle = |stands: &Bits, lenient: bool| {
-                source.replace(c.source.borrow().clone());
-                let mut open = Void {
-                    all: lost.clone(),
-                    shut: lost.clone(),
-                };
-                open.all.union(&gone);
-                let now = Some(Now {
-                    stands,
-                    source: &source,
-                });
-                self.settle(id, c, set, open.minus(stands), Mode { lenient, now })
-            };
-            // Events with authority show the age of what they list or build
-            // on; that may free more such events.
-            loop {
-                let unclean = settle(&stands, true)?;
-                if unclean.all.is_empty() {
-                    return Ok(unclean);
-                }
-                let live = set.minus(&unclean.all);
-                let parent = c.fold(set, &unclean).parent.or(group_of(c.raw.create));
-                let mut seen = self.seen(id, &self.chain(id, parent, true).0)?;
-                let own = c.seen(live.iter());
-                seen.extend(own.iter().filter(|(s, _)| *s == id).map(|(_, h)| *h));
-                let mut more = c.log.closure(&seen);
-                live.iter().for_each(|i| more.union(&c.log.anc[i]));
-                more.union(&stands);
-                if more == stands {
-                    break;
-                }
-                stands = more;
-            }
-            let void = settle(&stands, false)?;
-            // Without the void events some may owe their authority to
-            // another Space than they claimed.
-            let live = set.minus(&void.all).minus(&stands);
-            let (l, g) = self.suspects(id, c, &live, &source.borrow())?;
-            let before = (lost.clone(), gone.clone());
-            lost.union(&l);
-            gone.union(&g);
-            if before == (lost.clone(), gone.clone()) {
-                return Ok(void);
-            }
-        }
-    }
-
-    /// Of the events of removed devices, those that a removal of the device
-    /// lists.
-    fn listed_on_removal(&self, id: SpaceId, c: &Checked, gone: &Bits) -> Bits {
-        let mut out = c.log.none();
-        for i in gone.iter() {
-            let ev = c.log.events[i];
-            let device = ev.device.iter();
-            let seen = device.flat_map(|d| self.world.devices().seen(&ev.signer, d, &id));
-            if c.log.closure(&seen.collect::<Vec<_>>()).has(i) {
-                out.set(i);
-            }
-        }
-        out
+    /// The events of Space `id` that the removal of `person`'s device `d`
+    /// lets stand.
+    pub(crate) fn listed_on_removal(
+        &self,
+        id: SpaceId,
+        c: &Checked,
+        (person, d): &(PeerKey, PeerKey),
+    ) -> Bits {
+        c.log.closure(&self.world.devices().seen(person, d, &id))
     }
 
     /// The current policy of `id`. `Unavailable` while an event cannot be
     /// checked, or lacks an ancestor.
     pub fn now(&self, id: SpaceId) -> Result<Arc<EvaluatedSpace>> {
-        let top = self.busy.borrow().is_empty();
-        if let Some((e, anywhere)) = self.lock().get(&id)
-            && (*anywhere || top)
-        {
-            return Ok(e.clone());
-        }
-        if self.busy.borrow().contains(&id) {
-            *self.cycle.borrow_mut() = true;
-            return invalid(CIRCLE);
-        }
-        if let Some(e) = self.provisional.borrow().get(&id) {
-            return Ok(e.clone());
-        }
-        self.busy.borrow_mut().push(id);
-        let r = self.evaluate(id).map(Arc::new);
-        self.busy.borrow_mut().pop();
-        let circle = *self.cycle.borrow();
-        if top {
-            *self.cycle.borrow_mut() = false;
-            self.provisional.borrow_mut().clear();
-        }
-        let r = r?;
-        match top || !circle {
-            true => {
-                self.lock().insert(id, (r.clone(), !circle));
+        if let Some(w) = &*self.work.borrow() {
+            if let Some(came) = self.ring.borrow().get(&id) {
+                w.asked.borrow_mut().insert(id);
+                return match came {
+                    Some(r) if w.id != id => r.clone(),
+                    _ => invalid(CIRCLE),
+                };
             }
-            false => {
-                self.provisional.borrow_mut().insert(id, r.clone());
+        } else if self.known(&id).is_none() {
+            let next = |s: &SpaceId| self.world.raw(s).map(|r| over(&r)).unwrap_or_default();
+            for ring in rings(id, next) {
+                if ring.iter().any(|s| self.known(s).is_none()) {
+                    self.settle(&ring);
+                }
             }
         }
-        Ok(r)
+        self.known(&id).unwrap_or_else(|| {
+            unavailable(format!("Space {} was not evaluated first", id.to_hex()))
+        })
+    }
+
+    fn known(&self, id: &SpaceId) -> Option<Result<Arc<EvaluatedSpace>>> {
+        if let Some(e) = self.lock().get(id) {
+            return Some(Ok(e.clone()));
+        }
+        self.failed.borrow().get(id).map(|e| Err(e.clone()))
+    }
+
+    /// Evaluates the Spaces of `ring`, which depend on one another; all else
+    /// they depend on is known. Each is evaluated by what the others came to
+    /// the time before, at first as circles, and again as long as what it
+    /// asked for changes. So one evaluation never waits for another, and all
+    /// peers come to the same, wherever they begin.
+    fn settle(&self, ring: &[SpaceId]) {
+        *self.ring.borrow_mut() = ring.iter().map(|s| (*s, None)).collect();
+        let mut asked: HashMap<SpaceId, BTreeSet<SpaceId>> = HashMap::new();
+        let mut times: HashMap<SpaceId, usize> = HashMap::new();
+        let mut todo = ring.to_vec();
+        // An earlier state. Once that is back, all goes on as it did since.
+        let (mut round, mut then) = (0usize, self.ring.borrow().clone());
+        while !todo.is_empty() {
+            let mut came = Vec::new();
+            for id in &todo {
+                *self.work.borrow_mut() = Some(Work {
+                    id: *id,
+                    asked: RefCell::default(),
+                });
+                let r = Some(self.evaluate(*id).map(Arc::new));
+                *times.entry(*id).or_default() += 1;
+                if let Some(w) = self.work.borrow_mut().take() {
+                    asked.insert(*id, w.asked.into_inner());
+                }
+                if self.ring.borrow()[id] != r {
+                    came.push((*id, r));
+                }
+            }
+            let changed: BTreeSet<SpaceId> = came.iter().map(|(s, _)| *s).collect();
+            self.ring.borrow_mut().extend(came);
+            if self.ring.borrow().iter().all(|(s, r)| same(r, &then[s])) {
+                break;
+            }
+            round += 1;
+            if round.is_power_of_two() {
+                then = self.ring.borrow().clone();
+            }
+            let again = |s: &&SpaceId| {
+                let others = asked[*s].iter().filter(|o| *o != *s);
+                times[*s] < ROUNDS && others.into_iter().any(|o| changed.contains(o))
+            };
+            todo = ring.iter().filter(again).copied().collect();
+        }
+        for (id, r) in self.ring.take() {
+            match r {
+                Some(Ok(e)) => {
+                    self.lock().insert(id, e);
+                }
+                Some(Err(e)) => {
+                    self.failed.borrow_mut().insert(id, e);
+                }
+                None => {}
+            }
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Policies> {
@@ -1289,9 +1110,15 @@ impl<'a> Eval<'a> {
 
     fn evaluate(&self, id: SpaceId) -> Result<EvaluatedSpace> {
         let c = self.checked(id)?;
-        match self.check_creator(c.raw.create) {
+        // An invited peer may lack the parent or the group. If the group is
+        // here, what the creation cites there has to come first.
+        let create = c.raw.create;
+        match self.check_place(create) {
             Ok(()) | Err(Error::Unavailable(_)) => {}
             Err(e) => return Err(e),
+        }
+        if group_of(create).is_none_or(|g| self.world.raw(&g).is_some()) {
+            self.check_signer(create)?;
         }
         let mut all = c.log.none();
         (0..c.log.len()).for_each(|i| {
@@ -1321,8 +1148,8 @@ impl<'a> Eval<'a> {
                 None => return unavailable(format!("access event {} is unchecked", x.to_hex())),
             }
         }
-        let void = self.void(id, &c, &valid)?;
-        let s = c.fold(&valid, &void);
+        let judge = Judge::new(self, id, &c, &valid, true)?;
+        let View { state: s, void, .. } = judge.view()?;
         let live: Vec<usize> = valid.minus(&void.all).iter().collect();
         let mut audit: Vec<AuditEntry> = live
             .iter()
@@ -1339,8 +1166,24 @@ impl<'a> Eval<'a> {
             .collect();
         audit.sort_by_key(|a| (a.at, a.event));
         let ids = |v: Vec<usize>| v.into_iter().map(|i| c.log.ids[i]).collect();
-        let seen = c.seen(live.iter().copied());
-        let is_group = c.raw.create.is_group;
+        let mut lists = Vec::new();
+        for i in &judge.speaking()? {
+            let seen = &c.log.events[*i].seen;
+            let by = match seen.is_empty() {
+                true => Vec::new(),
+                false => judge.acted_by(*i)?,
+            };
+            lists.extend(seen.iter().map(|(s, hs)| Listing {
+                space: *s,
+                seen: hs.clone(),
+                signer: c.log.events[*i].signer,
+                by: by.clone(),
+            }));
+        }
+        let seen = lists
+            .iter()
+            .flat_map(|l| l.seen.iter().map(|h| (l.space, *h)))
+            .collect();
         // Only an admitted peer vouches for being in scope, so in a signed
         // Space, where edits travel by signature, Everyone never writes.
         let most = match s.signing {
@@ -1349,11 +1192,8 @@ impl<'a> Eval<'a> {
         };
         Ok(EvaluatedSpace {
             id,
-            owner: match c.raw.create.owner {
-                Some(o) if !is_group => o,
-                _ => IdentityId::Group(id.0),
-            },
-            is_group,
+            owner: c.raw.create.owner,
+            is_group: c.raw.create.is_group,
             parent: s.parent,
             explicit_access: s.explicit,
             members: Rc::unwrap_or_clone(s.members),
@@ -1366,12 +1206,16 @@ impl<'a> Eval<'a> {
             name: s.name,
             app_meta: s.app_meta,
             approved: s.approved,
+            moved_to: s.moved_to,
             audit,
             heads: ids(c.log.maximal(&live)),
             void_events: ids(void.all.iter().collect()),
             valid_events: ids(valid.iter().collect()),
             rejected_events: rejected,
             seen,
+            lists,
+            standing: judge.standing()?,
+            basis: judge.changes(),
         })
     }
 
@@ -1426,16 +1270,51 @@ impl<'a> Eval<'a> {
         from.into_iter().filter_map(heads).collect()
     }
 
+    /// As `cite`, for an event of `id`: also the Spaces above it as its log
+    /// alone has them, by which the event is judged, and what earlier events
+    /// cite, which may be void: what follows them must know it.
+    fn cite_on(&self, id: SpaceId, mut from: Vec<SpaceId>, all: bool) -> Result<Heads> {
+        let c = self.checked(id)?;
+        let e = self.now(id)?;
+        let heads: Vec<Hash> = e.heads.iter().copied().collect();
+        let at = &self.at(id, &heads)?.state;
+        if all || !at.explicit {
+            let parent = at.parent.or(group_of(c.raw.create));
+            from.extend(self.chain(id, parent, all).0);
+        }
+        let mut out = self.cite(from);
+        let mut known = Vec::new();
+        for s in out.keys().chain([&id]) {
+            let (c, e) = (self.checked(*s)?, self.now(*s)?);
+            // Also void events, where events in effect build on them.
+            let on = c.log.closure(&e.heads);
+            known.extend(on.iter().map(|i| &c.log.events[i].context));
+        }
+        for (s, heads) in &mut out {
+            let log = &self.checked(*s)?.log;
+            let old = known.iter().filter_map(|cx| cx.get(s)).flatten();
+            let all: BTreeSet<usize> = old
+                .chain(heads.iter())
+                .filter_map(|h| log.index.get(h).copied())
+                .collect();
+            let all: Vec<usize> = all.into_iter().collect();
+            let mut top: Vec<Hash> = log.maximal(&all).iter().map(|i| log.ids[*i]).collect();
+            top.sort();
+            *heads = top;
+        }
+        Ok(out)
+    }
+
     /// What an event or snapshot in `id` cites of other Spaces.
     pub fn context(&self, id: SpaceId, all: bool, guests: bool) -> Result<Heads> {
-        Ok(self.cite(self.authorities(id, all, guests)?))
+        self.cite_on(id, self.authorities(id, all, guests)?, all)
     }
 
     /// What moving `id` under `parent` cites: also who has rights there.
     pub fn move_context(&self, id: SpaceId, parent: SpaceId) -> Result<Heads> {
         let mut from = self.authorities(id, true, false)?;
         from.extend(self.chain(id, Some(parent), true).0);
-        Ok(self.cite(from))
+        self.cite_on(id, from, true)
     }
 
     /// What the creation of a Space of `owner` cites.
@@ -1544,7 +1423,7 @@ impl<'a> Eval<'a> {
             own?;
         }
         if a.level == Level::None && e.explicit_access && most > Level::None {
-            a.oversee_only = self.ancestor_admin(e.parent, person, When::Now) == Ok(true);
+            a.oversee_only = self.ancestor_admin(id, e.parent, person, When::Now) == Ok(true);
         }
         Ok(a)
     }
@@ -1576,21 +1455,12 @@ impl<'a> Eval<'a> {
         if !a.can_write() {
             return denied("the snapshot's author could not write");
         }
-        // It knows every access event its parents knew. Void ones it leaves
-        // out: a removed admin would decide what everyone must cite.
-        let c = self.checked(id)?;
-        let mut behind = c.log.none();
+        // It may leave out what its parents knew: that may have been void, and
+        // have come into force again since. If it shows that the author had
+        // lost access, the snapshot is held like any other of theirs.
         for p in &rec.parents {
-            let Some(p) = known.get(p) else {
+            if !known.contains_key(p) {
                 return unavailable(format!("snapshot {} is not here", p.to_hex()));
-            };
-            behind.union(&c.log.closure(&p.access_heads));
-        }
-        let behind = behind.minus(&c.log.closure(&rec.access_heads));
-        if !behind.is_empty() {
-            let void = &self.now(id)?.void_events;
-            if behind.iter().any(|i| !void.contains(&c.log.ids[i])) {
-                return denied("a snapshot cannot go back behind its parents' access state");
             }
         }
         Ok(())

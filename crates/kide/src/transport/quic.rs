@@ -103,7 +103,7 @@ impl Quic {
         };
         let writer = Writer {
             send,
-            _conn: conn,
+            conn,
             rt: self.rt.clone(),
         };
         Ok((reader, writer, client))
@@ -251,11 +251,7 @@ impl Transport for Backs {
             conn: conn.clone(),
             rt: rt.clone(),
         };
-        let writer = Writer {
-            send,
-            _conn: conn,
-            rt,
-        };
+        let writer = Writer { send, conn, rt };
         Ok(Box::new(Blocking::with(
             Bridge(reader, writer),
             Client::new(),
@@ -297,7 +293,8 @@ struct Reader {
 /// The sending half, as a blocking `Write`.
 struct Writer {
     send: SendStream,
-    _conn: Connection,
+    /// Kept open, as the reader's.
+    conn: Connection,
     rt: Arc<Runtime>,
 }
 
@@ -343,6 +340,10 @@ impl Write for Writer {
             .block_on(async { timeout(TIMEOUT, self.send.write_all(buf)).await });
         match r {
             Ok(Ok(())) => Ok(buf.len()),
+            // Whichever half notices first gives the peer's reason.
+            Ok(Err(wtransport::error::StreamWriteError::NotConnected)) => {
+                Err(io::Error::other(self.rt.block_on(self.conn.closed())))
+            }
             Ok(Err(e)) => Err(io::Error::other(e)),
             Err(_) => Err(io::ErrorKind::TimedOut.into()),
         }
@@ -863,6 +864,17 @@ mod tests {
             matches!(event, LiveEvent::Ended(ref e) if e.to_string().contains("a key this server does not admit")),
             "{event:?}"
         );
+    }
+
+    #[test]
+    fn a_write_after_the_server_closed_gives_its_reason() {
+        let (server, id) = start(sample_served(&[], Hash::ZERO, VERSION));
+        let quic = client(&id, None);
+        let (reader, mut writer, _) = quic.open(&url(&server)).unwrap();
+        writer.write_all(&[1, 0, 0, 0, 0xff]).unwrap(); // no such message
+        let closed = reader.rt.block_on(reader.conn.closed()).to_string();
+        let e = writer.write_all(b"x").unwrap_err().to_string();
+        assert_eq!(e, closed);
     }
 
     #[test]

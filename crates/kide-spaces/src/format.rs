@@ -15,10 +15,17 @@ use kide::auth::PeerKey;
 use kide::hash::{Hash, from_hex, h, to_hex};
 use std::collections::{BTreeMap, BTreeSet};
 
-const VERSION: &str = "2";
+const VERSION: &str = "3";
 
-/// The most bytes of an event or device record: every peer keeps them all.
-pub const MAX_EVENT_BYTES: usize = 256 << 10;
+/// The most bytes of an event. It cites all heads, of its Space and of those
+/// above, and someone may have made as many as a log takes.
+pub const MAX_EVENT_BYTES: usize = 8 << 20;
+
+/// The most bytes of what an event says, apart from what it cites.
+pub(crate) const MAX_OP_BYTES: usize = 256 << 10;
+
+/// The most admins a group begins with.
+const MAX_ADMINS: usize = 4096;
 
 /// The most bytes of a snapshot.
 pub const MAX_SNAPSHOT_BYTES: usize = 16 << 20;
@@ -27,9 +34,9 @@ pub const MAX_SNAPSHOT_BYTES: usize = 16 << 20;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreateEvent {
     pub is_group: bool,
-    /// Owning identity for a Space (`is_group == false`), or `None` for a group root.
-    pub owner: Option<IdentityId>,
-    /// Founding admins for a group (`is_group == true`, non-empty, sorted).
+    /// Who owns it, for good. A group belongs to the person who signs this.
+    pub owner: IdentityId,
+    /// A group's first admins besides its owner, sorted.
     pub admins: Vec<PeerKey>,
     pub parent: Option<SpaceId>,
     /// The owning group's access heads that make the signer its admin.
@@ -56,7 +63,7 @@ impl CreateEvent {
         }
         let mut ev = CreateEvent {
             is_group: false,
-            owner: Some(owner),
+            owner,
             admins: Vec::new(),
             parent,
             context,
@@ -74,7 +81,7 @@ impl CreateEvent {
     }
 
     /// Signs a new group-identity creation event (`kind = create_group`).
-    /// The signer must be one of the founding `admins`.
+    /// The signer owns it; `admins` are its first admins besides them.
     pub fn sign_group(
         mut admins: Vec<PeerKey>,
         parent: Option<SpaceId>,
@@ -82,21 +89,16 @@ impl CreateEvent {
         created_at: u64,
         signer: &dyn Signer,
     ) -> Result<(Self, Vec<u8>, Hash)> {
-        admins.sort();
-        admins.dedup();
-        if admins.is_empty() {
-            return invalid("group creation requires at least one admin");
-        }
         if device_of(signer).is_some() {
             return invalid("a group is created with a person's own key");
         }
         let pk = signer.public_key();
-        if !admins.contains(&pk) {
-            return invalid("group creation signer must be one of its founding admins");
-        }
+        admins.sort();
+        admins.dedup();
+        admins.retain(|k| *k != pk);
         let mut ev = CreateEvent {
             is_group: true,
-            owner: None,
+            owner: IdentityId::Key(pk),
             admins,
             parent,
             context: Heads::new(),
@@ -128,27 +130,18 @@ impl CreateEvent {
 
     fn encode_body(&self) -> Result<String> {
         let mut out = String::new();
-        out.push_str("v = 2\n");
-        if self.is_group {
-            if self.admins.is_empty() {
-                return invalid("group creation requires at least one admin");
-            }
-            out.push_str("kind = create_group\n");
-            let mut sorted = self.admins.clone();
-            sorted.sort();
-            sorted.dedup();
-            for a in &sorted {
-                out.push_str("admin = ");
-                out.push_str(&encode_npub(a));
-                out.push('\n');
-            }
-        } else {
-            let Some(owner) = self.owner else {
-                return invalid("space creation requires an owner");
-            };
-            out.push_str("kind = create\n");
-            out.push_str("owner = ");
-            out.push_str(&encode_identity(&owner));
+        out.push_str("v = 3\n");
+        out.push_str(match self.is_group {
+            true => "kind = create_group\n",
+            false => "kind = create\n",
+        });
+        out.push_str("owner = ");
+        out.push_str(&encode_identity(&self.owner));
+        out.push('\n');
+        let admins: BTreeSet<&PeerKey> = self.admins.iter().collect();
+        for a in admins {
+            out.push_str("admin = ");
+            out.push_str(&encode_npub(a));
             out.push('\n');
         }
         out.push_str("parent = ");
@@ -177,24 +170,20 @@ impl CreateEvent {
         let mut idx = 0;
         expect_kv(&lines, &mut idx, "v", VERSION)?;
         let kind = next_value(&lines, &mut idx, "kind")?;
-        let (is_group, owner, admins) = match kind {
-            "create" => {
-                let owner_str = next_value(&lines, &mut idx, "owner")?;
-                (false, Some(decode_identity(owner_str)?), Vec::new())
-            }
-            "create_group" => {
-                let mut admins = Vec::new();
-                while idx < lines.len() && lines[idx].0 == "admin" {
-                    admins.push(decode_npub(lines[idx].1)?);
-                    idx += 1;
-                }
-                if admins.is_empty() {
-                    return invalid("create_group missing admin");
-                }
-                (true, None, admins)
-            }
+        let is_group = match kind {
+            "create" => false,
+            "create_group" => true,
             other => return invalid(format!("unexpected create kind {other:?}")),
         };
+        let owner = decode_identity(next_value(&lines, &mut idx, "owner")?)?;
+        let mut admins = Vec::new();
+        while is_group && idx < lines.len() && lines[idx].0 == "admin" {
+            admins.push(decode_npub(lines[idx].1)?);
+            idx += 1;
+        }
+        if admins.len() > MAX_ADMINS {
+            return invalid("too many first admins");
+        }
         let parent_str = next_value(&lines, &mut idx, "parent")?;
         let parent = match parent_str {
             "none" => None,
@@ -210,8 +199,8 @@ impl CreateEvent {
         if idx != lines.len() {
             return invalid("unexpected trailing fields in create.event");
         }
-        if is_group && !admins.contains(&signer) {
-            return invalid("create_group signer must be listed as a founding admin");
+        if is_group && (owner != IdentityId::Key(signer) || admins.contains(&signer)) {
+            return invalid("a group is created by its owner");
         }
         let ev = CreateEvent {
             is_group,
@@ -318,7 +307,7 @@ impl AccessEvent {
     fn encode_body(&self) -> Result<String> {
         validate_op(&self.op)?;
         let mut out = String::new();
-        out.push_str("v = 2\n");
+        out.push_str("v = 3\n");
         out.push_str("kind = access\n");
         out.push_str("space = ");
         out.push_str(&self.space.to_hex());
@@ -414,6 +403,10 @@ impl AccessEvent {
                 out.push_str(mode.as_str());
                 out.push('\n');
             }
+            RuleOp::MovedTo(to) => {
+                out.push_str("op = moved_to\n");
+                out.push_str(&format!("to = {}\n", to.to_hex()));
+            }
             RuleOp::SetParent(parent) => {
                 out.push_str("op = parent_set\n");
                 out.push_str("parent = ");
@@ -504,6 +497,10 @@ impl AccessEvent {
         let parents = decode_hash_list(next_value(&lines, &mut idx, "parents")?)?;
         let context = decode_heads(&lines, &mut idx, "context")?;
         let seen = decode_heads(&lines, &mut idx, "seen")?;
+        let rest = lines[idx..].iter().map(|(k, v)| k.len() + v.len());
+        if rest.sum::<usize>() > MAX_OP_BYTES {
+            return invalid("the access event says too much");
+        }
         let at = parse_u64(next_value(&lines, &mut idx, "at")?, "at")?;
         let op_kind = next_value(&lines, &mut idx, "op")?;
         let op = match op_kind {
@@ -587,6 +584,10 @@ impl AccessEvent {
                     other => return invalid(format!("bad signing_mode {other:?}")),
                 };
                 RuleOp::SetSigningMode(mode)
+            }
+            "moved_to" => {
+                let to = next_value(&lines, &mut idx, "to")?;
+                RuleOp::MovedTo(SpaceId(Hash::from_hex(to)?))
             }
             "parent_set" => {
                 let parent = match next_value(&lines, &mut idx, "parent")? {
@@ -750,7 +751,7 @@ impl SnapshotRecord {
 
     fn encode_body(&self) -> String {
         let mut out = String::new();
-        out.push_str("v = 2\n");
+        out.push_str("v = 3\n");
         out.push_str("kind = snapshot\n");
         out.push_str("space = ");
         out.push_str(&self.space.to_hex());
@@ -871,6 +872,7 @@ pub fn validate_op(op: &RuleOp) -> Result<()> {
         | RuleOp::SetPublic { .. }
         | RuleOp::SnapshotApprove { .. }
         | RuleOp::SetSigningMode(_)
+        | RuleOp::MovedTo(_)
         | RuleOp::SetParent(_) => {}
     }
     Ok(())
@@ -1145,10 +1147,6 @@ mod tests {
             Err(Error::Corrupt(_)) | Err(Error::Invalid(_))
         ));
 
-        // Group creation requires signer to be among founding admins.
-        assert!(
-            CreateEvent::sign_group(vec![bob.public_key()], None, [1; 16], 10, &alice).is_err()
-        );
         let (gev, gbytes, gid) = CreateEvent::sign_group(
             vec![bob.public_key(), alice.public_key()],
             None,
@@ -1159,6 +1157,18 @@ mod tests {
         .unwrap();
         assert_eq!(gid, h(&gbytes));
         assert_eq!(CreateEvent::decode_verified(&gbytes).unwrap(), gev);
+        // Whoever signs it owns it, and is not listed as well.
+        assert_eq!(gev.owner, IdentityId::Key(alice.public_key()));
+        assert_eq!(gev.admins, [bob.public_key()]);
+
+        // No one creates a group for someone else.
+        let mut theirs = gev;
+        theirs.owner = IdentityId::Key(bob.public_key());
+        theirs.admins.clear();
+        let digest = domain_digest("create_group", theirs.encode_body().unwrap().as_bytes());
+        theirs.sig = alice.sign(&digest.unwrap()).unwrap();
+        let r = CreateEvent::decode_verified(&theirs.encode().unwrap());
+        assert!(matches!(r, Err(Error::Invalid(_))));
     }
 
     #[test]
@@ -1196,6 +1206,7 @@ mod tests {
             RuleOp::SetPublic { read_only: true },
             RuleOp::SetSigningMode(SigningMode::Anonymous),
             RuleOp::SetParent(Some(SpaceId(h(b"parent")))),
+            RuleOp::MovedTo(SpaceId(h(b"copy"))),
             RuleOp::SetSyncPolicy(SyncPolicy {
                 mode: SyncMode::Small {
                     max_bytes: 2_000_000,
@@ -1265,7 +1276,7 @@ mod tests {
         );
         // Negative: crafted public_set with level = edit must fail decode.
         let fake_public = format!(
-            "v = 2\nkind = access\nspace = {}\nparents = none\nat = 1\nop = public_set\nlevel = edit\nsigner = {}\nsig = {}\n",
+            "v = 3\nkind = access\nspace = {}\nparents = none\nat = 1\nop = public_set\nlevel = edit\nsigner = {}\nsig = {}\n",
             space.to_hex(),
             encode_npub(&alice.public_key()),
             to_hex(&[0; 64])

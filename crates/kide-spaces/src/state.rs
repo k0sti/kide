@@ -30,6 +30,7 @@ pub(crate) struct State {
     pub app_meta: BTreeMap<String, String>,
     /// Held snapshots an admin approved.
     pub approved: BTreeSet<Hash>,
+    pub moved_to: BTreeSet<SpaceId>,
 }
 
 impl State {
@@ -47,18 +48,8 @@ impl State {
             name: None,
             app_meta: BTreeMap::new(),
             approved: BTreeSet::new(),
+            moved_to: BTreeSet::new(),
         }
-    }
-
-    pub fn is_admin(&self, key: &PeerKey) -> bool {
-        self.members
-            .get(key)
-            .is_some_and(|(r, _)| *r == Role::Admin)
-    }
-
-    pub fn admins(&self) -> usize {
-        let admin = |(r, _): &&(Role, BTreeMap<String, String>)| *r == Role::Admin;
-        self.members.values().filter(admin).count()
     }
 
     /// `ev` on top of a state that holds all its ancestors and nothing else.
@@ -72,6 +63,7 @@ impl State {
                 }
             }
             RuleOp::AdminRecover { .. } => {
+                self.explicit = true;
                 Rc::make_mut(&mut self.members).insert(ev.signer, plain(Role::Admin));
             }
             RuleOp::MemberAdd { key, role, meta } => {
@@ -97,6 +89,7 @@ impl State {
             RuleOp::SetPublic { read_only } => self.public_read = *read_only,
             RuleOp::SetSigningMode(m) => self.signing = *m,
             RuleOp::SetParent(p) => self.parent = *p,
+            RuleOp::MovedTo(s) => self.moved_to = BTreeSet::from([*s]),
             RuleOp::SetSyncPolicy(p) => self.sync = p.clone(),
             RuleOp::NameClaim { .. } => self.name = binding(id, ev),
             RuleOp::SetAppMeta { key, value } => match value {
@@ -110,6 +103,43 @@ impl State {
             RuleOp::SnapshotApprove { snapshot } => {
                 self.approved.insert(*snapshot);
             }
+        }
+    }
+}
+
+impl State {
+    /// Drops what no right depends on, which may be large.
+    pub fn rights_only(&mut self) {
+        self.drop_settings();
+        self.guests.values_mut().for_each(|g| g.1.clear());
+        if self.members.values().any(|m| !m.1.is_empty()) {
+            let all = Rc::make_mut(&mut self.members);
+            all.values_mut().for_each(|m| m.1.clear());
+        }
+    }
+
+    fn drop_settings(&mut self) {
+        self.everyone.1.clear();
+        self.sync = SyncPolicy::default();
+        self.name = None;
+        self.app_meta.clear();
+        self.approved.clear();
+        self.moved_to.clear();
+    }
+
+    /// `apply` for a state of rights only.
+    pub fn apply_rights(&mut self, create: &CreateEvent, id: Hash, ev: &AccessEvent) {
+        self.apply(create, id, ev);
+        self.drop_settings();
+        match &ev.op {
+            RuleOp::MemberAdd { key, meta, .. } if !meta.is_empty() => {
+                let all = Rc::make_mut(&mut self.members);
+                all.entry(*key).and_modify(|m| m.1.clear());
+            }
+            RuleOp::GuestSet { subject, .. } => {
+                self.guests.entry(*subject).and_modify(|g| g.1.clear());
+            }
+            _ => {}
         }
     }
 }
@@ -142,6 +172,7 @@ enum Register<'a> {
     Public,
     Signing,
     Parent,
+    MovedTo,
     Sync,
     Name,
     Meta(&'a str),
@@ -156,7 +187,9 @@ fn registers(ev: &AccessEvent) -> (Register<'_>, Option<Register<'_>>) {
             let grant = explicit.then_some(Register::Member(ev.signer));
             return (Register::Mode, grant);
         }
-        RuleOp::AdminRecover { .. } => Register::Member(ev.signer),
+        RuleOp::AdminRecover { .. } => {
+            return (Register::Mode, Some(Register::Member(ev.signer)));
+        }
         RuleOp::MemberAdd { key, .. }
         | RuleOp::RoleSet { key, .. }
         | RuleOp::MemberRemove { key } => Register::Member(*key),
@@ -167,6 +200,7 @@ fn registers(ev: &AccessEvent) -> (Register<'_>, Option<Register<'_>>) {
         RuleOp::SetPublic { .. } => Register::Public,
         RuleOp::SetSigningMode(_) => Register::Signing,
         RuleOp::SetParent(_) => Register::Parent,
+        RuleOp::MovedTo(_) => Register::MovedTo,
         RuleOp::SetSyncPolicy(_) => Register::Sync,
         RuleOp::NameClaim { .. } => Register::Name,
         RuleOp::SetAppMeta { key, .. } => Register::Meta(key),
@@ -193,20 +227,19 @@ impl Void {
             shut: log.none(),
         }
     }
-
-    pub fn minus(&self, stands: &Bits) -> Void {
-        Void {
-            all: self.all.minus(stands),
-            shut: self.shut.minus(stands),
-        }
-    }
 }
 
-/// The state of the causally closed `set`, leaving out the events in `void`.
-/// A void switch to an own member list (`Void::shut`) still keeps the Space
-/// private, until an admin sets the mode again. A list left with no admin is
-/// not repaired here (`dag` does that).
-pub(crate) fn fold(create: &CreateEvent, log: &Log, set: &Bits, void: &Void) -> State {
+/// The state of the causally closed `set`, leaving out the events in `void`,
+/// and what shuts the Space, if anything: a void switch to an own member list
+/// (`Void::shut`) still keeps it private until an admin sets the mode again,
+/// but only those added since are on that list. A list left with no admin is
+/// not repaired here (`grants` does that).
+pub(crate) fn fold(
+    create: &CreateEvent,
+    log: &Log,
+    set: &Bits,
+    void: &Void,
+) -> (State, Vec<usize>) {
     let mut s = State::founding(create);
     let mut by: HashMap<Register, Vec<usize>> = HashMap::new();
     for i in set.iter().filter(|i| !void.all.has(*i)) {
@@ -226,15 +259,26 @@ pub(crate) fn fold(create: &CreateEvent, log: &Log, set: &Bits, void: &Void) -> 
         }
     }
     let modes = by.get(&Register::Mode).map_or(&[][..], |v| v);
-    s.explicit |= set
-        .iter()
-        .filter(|i| void.shut.has(*i))
-        .any(|i| makes_private(log.events[i]) && modes.iter().all(|m| log.anc[i].has(*m)));
-    s
+    let last = |i: &usize| modes.iter().all(|m| log.anc[*i].has(*m));
+    let shut = set.iter().filter(|i| void.shut.has(*i) && last(i));
+    let shut: Vec<usize> = shut.filter(|_| !s.explicit).collect();
+    if !shut.is_empty() {
+        s.explicit = true;
+        let on = |i: &usize| shut.iter().any(|m| log.anc[*i].has(*m));
+        let since = |k: &PeerKey| {
+            by.get(&Register::Member(*k))
+                .is_some_and(|v| v.iter().any(on))
+        };
+        Rc::make_mut(&mut s.members).retain(|k, _| since(k));
+    }
+    (s, shut)
 }
 
 pub(crate) fn makes_private(ev: &AccessEvent) -> bool {
-    matches!(ev.op, RuleOp::SetAccessMode { explicit: true })
+    matches!(
+        ev.op,
+        RuleOp::SetAccessMode { explicit: true } | RuleOp::AdminRecover { .. }
+    )
 }
 
 fn less(a: &BTreeSet<String>, b: &BTreeSet<String>) -> BTreeSet<String> {
@@ -252,7 +296,7 @@ fn settle(s: &mut State, create: &CreateEvent, log: &Log, r: &Register, top: &[u
     };
     match r {
         Register::Mode => {
-            let own = ops().any(|o| matches!(o, RuleOp::SetAccessMode { explicit: true }));
+            let own = top.iter().any(|i| makes_private(log.events[*i]));
             s.explicit = own || create.is_group;
         }
         Register::Member(key) => {
@@ -324,6 +368,14 @@ fn settle(s: &mut State, create: &CreateEvent, log: &Log, r: &Register, top: &[u
                 s.parent = p;
             }
         }
+        Register::MovedTo => {
+            s.moved_to = ops()
+                .filter_map(|o| match o {
+                    RuleOp::MovedTo(to) => Some(*to),
+                    _ => None,
+                })
+                .collect();
+        }
         Register::Sync => {
             let mut sorted = top.to_vec();
             sorted.sort_by_key(|i| (log.events[*i].at, log.ids[*i]));
@@ -388,6 +440,7 @@ mod tests {
         let mut all = BTreeMap::new();
         let mut head = Vec::new();
         let mut state = State::founding(&create);
+        let mut rights = state.clone();
         for at in 0..150u64 {
             let by = &keys[next(3) as usize];
             let key = keys[next(3) as usize].public_key();
@@ -396,7 +449,7 @@ mod tests {
             let caps = BTreeSet::from([format!("c{}", next(3))]);
             let subject = Subject::Identity(IdentityId::Key(key));
             let flag = next(2) == 0;
-            let op = match next(16) {
+            let op = match next(17) {
                 0 => RuleOp::SetAccessMode { explicit: flag },
                 1 | 2 => RuleOp::MemberAdd {
                     key,
@@ -434,6 +487,7 @@ mod tests {
                     previous: None,
                     grace_until: None,
                 },
+                16 => RuleOp::MovedTo(SpaceId(h(&[at as u8]))),
                 13 => RuleOp::AdminRecover { reason: "r".into() },
                 14 => RuleOp::SetAppMeta {
                     key: "k".into(),
@@ -445,11 +499,15 @@ mod tests {
             };
             let (ev, _, x) = AccessEvent::sign(id, head, at, op, by).unwrap();
             state.apply(&create, x, &ev);
+            rights.apply_rights(&create, x, &ev);
             all.insert(x, ev);
             head = vec![x];
             let log = Log::build(id, &all);
-            let whole = fold(&create, &log, &log.closure(&head), &Void::none(&log));
+            let (whole, _) = fold(&create, &log, &log.closure(&head), &Void::none(&log));
             assert_eq!(state, whole, "after {at}");
+            let mut whole = whole;
+            whole.rights_only();
+            assert_eq!(rights, whole, "after {at}");
         }
     }
 }

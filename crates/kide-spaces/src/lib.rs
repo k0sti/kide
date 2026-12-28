@@ -1,17 +1,24 @@
 //! Kide Spaces: optional identity-owned Spaces, access-rules DAG, signed
 //! change-set verification, naming and selective sync above neutral Kide core.
 
+#[cfg(test)]
+extern crate self as kide_spaces; // for `tests/common`
+
 pub mod crypto;
 pub mod dag;
 pub mod devices;
 pub mod error;
+#[cfg(test)]
+mod flood_tests;
 pub mod format;
+mod grants;
 pub mod hooks;
 pub mod iface;
 mod log;
 pub mod npub;
 #[cfg(any(unix, windows))]
 mod review;
+mod rings;
 mod state;
 pub mod store;
 pub mod sync;

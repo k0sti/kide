@@ -6,8 +6,7 @@
 use crate::crypto::{Signer, device_of, domain_digest, verify_sig};
 use crate::error::{Result, corrupt, denied, invalid};
 use crate::format::{
-    MAX_EVENT_BYTES, decode_heads, encode_heads, expect_kv, next_value, parse_signed_lines,
-    parse_u64,
+    decode_heads, encode_heads, expect_kv, next_value, parse_signed_lines, parse_u64,
 };
 use crate::npub::{decode_npub, encode_npub};
 use crate::types::{Heads, Level};
@@ -17,6 +16,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The most records of one person.
 pub const MAX_RECORDS: usize = 1024;
+
+/// The largest record of a device list.
+pub const MAX_RECORD_BYTES: usize = 256 << 10;
 
 /// The most a device may do with its person's rights.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -146,7 +148,7 @@ impl DeviceRecord {
     }
 
     fn body(&self) -> String {
-        let mut s = String::from("v = 2\n");
+        let mut s = String::from("v = 3\n");
         let kind = match self.op {
             DeviceOp::Add { .. } => "device_add",
             DeviceOp::Remove { .. } => "device_remove",
@@ -179,12 +181,12 @@ impl DeviceRecord {
     }
 
     pub fn decode_verified(bytes: &[u8]) -> Result<DeviceRecord> {
-        if bytes.len() > MAX_EVENT_BYTES {
+        if bytes.len() > MAX_RECORD_BYTES {
             return invalid("the device record is too large");
         }
         let (lines, body, sig) = parse_signed_lines(bytes)?;
         let mut i = 0;
-        expect_kv(&lines, &mut i, "v", "2")?;
+        expect_kv(&lines, &mut i, "v", "3")?;
         let kind = next_value(&lines, &mut i, "kind")?;
         let person = decode_npub(next_value(&lines, &mut i, "person")?)?;
         let device = decode_npub(next_value(&lines, &mut i, "device")?)?;

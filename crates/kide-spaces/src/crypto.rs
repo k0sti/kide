@@ -70,7 +70,7 @@ pub(crate) fn device_of(signer: &dyn Signer) -> Option<PeerKey> {
     Some(signer.public_key()).filter(|k| *k != signer.person())
 }
 
-/// Domain-separated SHA-256 digest: `H("kide-space " || kind || " v2\0" || body)`.
+/// Domain-separated SHA-256 digest: `H("kide-space " || kind || " v3\0" || body)`.
 pub fn domain_digest(kind: &str, body: &[u8]) -> Result<Hash> {
     if kind.is_empty() || kind.as_bytes().contains(&0) {
         return invalid("invalid signature domain kind");
@@ -78,7 +78,7 @@ pub fn domain_digest(kind: &str, body: &[u8]) -> Result<Hash> {
     let mut buf = Vec::with_capacity(15 + kind.len() + body.len());
     buf.extend_from_slice(b"kide-space ");
     buf.extend_from_slice(kind.as_bytes());
-    buf.extend_from_slice(b" v2\0");
+    buf.extend_from_slice(b" v3\0");
     buf.extend_from_slice(body);
     Ok(h(&buf))
 }

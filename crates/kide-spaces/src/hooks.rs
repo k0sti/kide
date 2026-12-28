@@ -38,9 +38,10 @@ pub fn spaces_admission(
 
 /// Builds the `KeysAt` of `kide::transport::Server::mutual` over FIPS: from
 /// the address of a FIPS node, only the devices on that node that may read the
-/// Space when they connect. Someone removed during a session gets nothing
-/// more only with `spaces_read_rule` too, except what the session had already
-/// reached; ending live sessions is up to the application.
+/// Space when they prove their key. Someone removed during a session is cut
+/// off only with `spaces_read_rule` too, and even then may still fetch every
+/// file listed in a folder the session had read; ending sessions, live ones
+/// included, is up to the application.
 pub fn spaces_fips_keys(
     spaces: Arc<KideSpaces>,
     space_id: SpaceId,

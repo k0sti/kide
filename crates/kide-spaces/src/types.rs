@@ -267,12 +267,17 @@ pub enum RuleOp {
     },
     SetSigningMode(SigningMode),
     SetParent(Option<SpaceId>),
+    /// The owner says that this Space goes on as another, which may be
+    /// someone else's copy of it. No one's rights change.
+    MovedTo(SpaceId),
     SetSyncPolicy(SyncPolicy),
     NameClaim {
         name: String,
         previous: Option<String>,
         grace_until: Option<u64>,
     },
+    /// An admin of any Space above makes this one private, with themselves as
+    /// an admin.
     AdminRecover {
         reason: String,
     },
@@ -327,6 +332,9 @@ pub struct SpaceInfo {
     pub public_read: bool,
     pub everyone_level: Level,
     pub app_meta: BTreeMap<String, String>,
+    /// Where it goes on (`RuleOp::MovedTo`). Several if the owner signed
+    /// different ones apart: then none is to be followed unasked.
+    pub moved_to: BTreeSet<SpaceId>,
 }
 
 /// Guest grant entry in an evaluated `AccessView`.

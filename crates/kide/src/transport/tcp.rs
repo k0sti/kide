@@ -53,7 +53,7 @@ impl Transport for Tcp {
 
 /// TCP where the address tells the machine but not the program behind it
 /// (FIPS, §4.2): the server must prove `server`'s key, and then this end
-/// answers with `key`. Both sign the server's address and port as its name.
+/// answers with `key`. Both sign the two ends of the connection (`ends`).
 pub struct Mutual {
     pub tcp: Tcp,
     pub key: Arc<Secret>,
@@ -62,7 +62,8 @@ pub struct Mutual {
 
 impl Mutual {
     fn client(&self, stream: &TcpStream) -> Result<Client> {
-        let name = stream.peer_addr().map_err(net_err)?.to_string();
+        let (mine, theirs) = (stream.local_addr(), stream.peer_addr());
+        let name = ends(mine.map_err(net_err)?, theirs.map_err(net_err)?);
         Ok(Client::with_key(self.key.clone(), &name).expecting(self.server, nonce()?))
     }
 }
@@ -81,6 +82,14 @@ impl Transport for Mutual {
         let close = closer(&stream)?;
         connect(reader, stream, client, close, events, PING)
     }
+}
+
+/// What both ends sign as the server's name where only the machines are known
+/// (§4.2): the client's address and port, and the server's. No two open
+/// connections share them, so neither proof serves on another connection.
+pub(super) fn ends(client: SocketAddr, server: SocketAddr) -> String {
+    let plain = |a: SocketAddr| SocketAddr::new(a.ip().to_canonical(), a.port());
+    format!("{} {}", plain(client), plain(server))
 }
 
 /// Breaks `stream`, from any thread.

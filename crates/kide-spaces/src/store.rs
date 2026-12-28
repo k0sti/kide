@@ -9,7 +9,8 @@ use crate::dag::{
 };
 use crate::devices::{DeviceOp, DeviceRecord, DeviceScope, Devices};
 use crate::error::{Error, Result, denied, invalid};
-use crate::format::{AccessEvent, CreateEvent, change_id};
+use crate::format::{AccessEvent, CreateEvent, MAX_EVENT_BYTES, MAX_OP_BYTES, change_id};
+use crate::grants::promoted;
 use crate::iface::Spaces;
 use crate::sync::evaluate_sync;
 use crate::types::{
@@ -20,6 +21,7 @@ use kide::auth::PeerKey;
 use kide::format::manifest::PathEntry;
 use kide::hash::{Hash, h};
 use kide::names::platform_key;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -45,6 +47,18 @@ const MAX_HELD: usize = 256;
 const MAX_HELD_BYTES: usize = 4 << 20;
 const MAX_HELD_ALL: usize = 64 << 20;
 const LITTLE: usize = 64 << 10;
+
+/// The most events in force of one log, besides the owner's own (`removals`),
+/// and the most void ones that something needs. An admin who wants to can fill it; it still takes what the
+/// owner signs to remove someone, to get in, or to go on elsewhere.
+pub(crate) const MAX_LOG: usize = 4 * MAX_EVENTS;
+
+/// The most bytes in force, and four times that in all: an honest event may
+/// be large, as it cites all heads, but few are.
+const MAX_LOG_BYTES: usize = 64 << 20;
+
+/// The most bytes that the removal of a device lists as known.
+const MAX_SEEN_BY_DEVICE: usize = 200 << 10;
 
 struct StoredSpace {
     create: CreateEvent,
@@ -90,9 +104,10 @@ impl StoredSpace {
 struct Registry {
     spaces: BTreeMap<SpaceId, StoredSpace>,
     devices: Devices,
-    /// Missing events that present admins cite in other Spaces: kept once
-    /// they come, even if void.
-    wanted: BTreeSet<Hash>,
+    /// Missing access events that events of present admins and snapshots of
+    /// present writers cite, by the Space of those and who signed them: kept
+    /// once they come, even if void.
+    wanted: BTreeMap<(SpaceId, PeerKey), BTreeSet<Hash>>,
 }
 
 impl Registry {
@@ -145,6 +160,204 @@ pub struct KideSpaces {
     approvals: Mutex<HashMap<SpaceId, Arc<Approvals>>>,
 }
 
+/// What `ev` cites of other Spaces.
+fn cited(ev: &AccessEvent) -> impl Iterator<Item = (SpaceId, Hash)> + '_ {
+    let all = ev.context.iter();
+    all.flat_map(|(s, hs)| hs.iter().map(|h| (*s, *h)))
+}
+
+/// `from`, and all that they build on or cite in any Space.
+fn built_on(reg: &Registry, from: Vec<(SpaceId, Hash)>) -> BTreeSet<Hash> {
+    let mut todo = from;
+    let mut out = BTreeSet::new();
+    while let Some((id, x)) = todo.pop() {
+        let ev = reg.spaces.get(&id).and_then(|s| s.events.get(&x));
+        let Some(ev) = ev.filter(|_| out.insert(x)) else {
+            continue;
+        };
+        todo.extend(ev.parents.iter().map(|p| (id, *p)));
+        todo.extend(cited(ev));
+    }
+    out
+}
+
+/// Whose rights an event sets.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Of {
+    Member(PeerKey),
+    Guest(Subject),
+    Everyone,
+    Public,
+    /// Those with rights only above.
+    Above,
+}
+
+/// Whose rights `op` sets, and to what.
+fn sets(op: &RuleOp) -> Option<(Of, Level)> {
+    let when = |yes: bool, l: Level| if yes { l } else { Level::None };
+    Some(match op {
+        RuleOp::MemberAdd { key, role, .. } | RuleOp::RoleSet { key, role } => {
+            (Of::Member(*key), role.level())
+        }
+        RuleOp::MemberRemove { key } => (Of::Member(*key), Level::None),
+        RuleOp::GuestSet { subject, level, .. } => (Of::Guest(*subject), *level),
+        RuleOp::GuestRemove { subject } => (Of::Guest(*subject), Level::None),
+        RuleOp::SetEveryone { level, .. } => (Of::Everyone, *level),
+        RuleOp::SetPublic { read_only } => (Of::Public, when(*read_only, Level::View)),
+        RuleOp::SetAccessMode { explicit } => (Of::Above, when(!explicit, Level::Admin)),
+        _ => return None,
+    })
+}
+
+/// Whose word it is. Each has room of their own.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum By {
+    Owner,
+    Themselves,
+    Other,
+}
+
+/// What the owner can still sign where someone filled the log: who may do
+/// less, who gets in, where it belongs, and where it goes on.
+fn regains(op: &RuleOp) -> bool {
+    match op {
+        RuleOp::AdminRecover { .. }
+        | RuleOp::SetAccessMode { .. }
+        | RuleOp::SetParent(_)
+        | RuleOp::MovedTo(_) => true,
+        _ => sets(op).is_some_and(|(_, l)| l < Level::Admin),
+    }
+}
+
+/// The events in force that do not count towards the limit, and by whom.
+/// This depends on the log alone, so that they are as many whether it comes
+/// whole or bit by bit. Those that are not `new` come first.
+///
+/// They are what the owner `regains` control by, and what others take rights
+/// away by: no one can fill a log to stay in, or to keep others in. For each
+/// event that does count and gave someone more there is one of the latter to
+/// each lower level, so they are few.
+fn removals(
+    s: &StoredSpace,
+    void: &BTreeSet<Hash>,
+    owner: Option<PeerKey>,
+    new: &dyn Fn(&Hash) -> bool,
+) -> BTreeMap<Hash, By> {
+    let mut given: BTreeMap<Of, Vec<Level>> = BTreeMap::new();
+    let mut give = |who, l| given.entry(who).or_default().push(l);
+    if !s.create.is_group {
+        give(Of::Above, Level::Admin);
+    }
+    for k in &s.create.admins {
+        give(Of::Member(*k), Level::Admin);
+    }
+    let mut owners: Vec<(bool, Hash)> = Vec::new();
+    // By level from the top, as one to Editor may count, and be lowered.
+    type Same = (Reverse<Level>, Of, By);
+    let mut all: BTreeMap<Same, Vec<(bool, Hash)>> = BTreeMap::new();
+    for (x, ev) in &s.events {
+        // `sets` has those added as admins.
+        if let Some(k) = promoted(ev).filter(|k| *k == ev.signer) {
+            give(Of::Member(k), Level::Admin);
+        }
+        let by_owner = Some(ev.signer) == owner;
+        if by_owner && regains(&ev.op) && !void.contains(x) {
+            owners.push((new(x), *x));
+        }
+        let Some((who, l)) = sets(&ev.op) else {
+            continue;
+        };
+        if l == Level::Admin || void.contains(x) || by_owner {
+            give(who, l);
+            continue;
+        }
+        let by = match who == Of::Member(ev.signer) {
+            true => By::Themselves,
+            false => By::Other,
+        };
+        let same = all.entry((Reverse(l), who, by)).or_default();
+        same.push((new(x), *x));
+    }
+    owners.sort();
+    let owners = owners.into_iter().take(MAX_EVENTS);
+    let mut few: BTreeMap<Hash, By> = owners.map(|(_, x)| (x, By::Owner)).collect();
+    for ((Reverse(l), who, by), mut xs) in all {
+        xs.sort();
+        let given = given.entry(who).or_default();
+        let times = given.iter().filter(|g| **g > l).count();
+        given.extend(xs.iter().skip(times).map(|_| l));
+        few.extend(xs.into_iter().take(times).map(|(_, x)| (x, by)));
+    }
+    few
+}
+
+/// Takes events that `may` go from `left`, none before those that build on
+/// it, until what is `over` is gone, by the `size` of each.
+fn cut_ends(
+    s: &StoredSpace,
+    left: &mut BTreeSet<Hash>,
+    mut over: usize,
+    size: &dyn Fn(&Hash) -> usize,
+    may: &dyn Fn(&Hash) -> bool,
+) {
+    if over == 0 {
+        return;
+    }
+    // How many build on each.
+    let mut on: BTreeMap<Hash, usize> = BTreeMap::new();
+    for p in left.iter().flat_map(|x| &s.events[x].parents) {
+        *on.entry(*p).or_default() += 1;
+    }
+    let ends = left.iter().filter(|x| !on.contains_key(x) && may(x));
+    let mut ends: BTreeSet<Hash> = ends.copied().collect();
+    while !ends.is_empty() {
+        for x in std::mem::take(&mut ends) {
+            if over == 0 {
+                return;
+            }
+            over = over.saturating_sub(size(&x));
+            left.remove(&x);
+            for p in &s.events[&x].parents {
+                let of = on.entry(*p).or_default();
+                *of = of.saturating_sub(1);
+                if *of == 0 && left.contains(p) && may(p) {
+                    ends.insert(*p);
+                }
+            }
+        }
+    }
+}
+
+/// Those of `of` that no other of them builds on.
+fn tops<'a>(of: BTreeSet<Hash>, parents: &dyn Fn(&Hash) -> Option<&'a Vec<Hash>>) -> Vec<Hash> {
+    let mut below = BTreeSet::new();
+    let mut next: Vec<Hash> = of.iter().filter_map(parents).flatten().copied().collect();
+    while let Some(x) = next.pop() {
+        if below.insert(x) {
+            next.extend(parents(&x).into_iter().flatten());
+        }
+    }
+    of.into_iter().filter(|x| !below.contains(x)).collect()
+}
+
+/// About how many bytes a record has of these heads.
+fn size_of(heads: &[Hash]) -> usize {
+    128 + 65 * heads.len()
+}
+
+/// Leaves Spaces out of `seen`, those with the most heads first, until it has
+/// at most `room` bytes: a removal has to fit whatever the one removed did.
+/// Their work there then counts as not known.
+fn shorten(seen: &mut Heads, room: usize) {
+    let mut all: usize = seen.values().map(|l| size_of(l)).sum();
+    let mut most: Vec<(usize, SpaceId)> = seen.iter().map(|(s, l)| (size_of(l), *s)).collect();
+    most.sort();
+    while let Some((n, s)) = most.pop().filter(|_| all > room) {
+        seen.remove(&s);
+        all -= n;
+    }
+}
+
 /// The outcome of each record of a batch.
 pub type Outcomes = BTreeMap<Hash, Result<()>>;
 
@@ -192,13 +405,7 @@ impl KideSpaces {
         if actual_id != *claimed_space {
             return denied("server URL SpaceId does not match create.event hash");
         }
-        let actual_owner = if ev.is_group {
-            IdentityId::Group(actual_id.0)
-        } else {
-            ev.owner
-                .ok_or_else(|| Error::Corrupt("missing owner on space create.event".into()))?
-        };
-        if actual_owner != *claimed_owner {
+        if ev.owner != *claimed_owner {
             return denied("server URL owner does not match create.event owner");
         }
         Ok(ev)
@@ -317,19 +524,30 @@ impl KideSpaces {
         persist: bool,
     ) -> Result<Outcomes> {
         let mut reg = self.write_reg();
-        let s = reg.get_mut(space)?;
         let mut out = Outcomes::new();
+        // One that no one may have created takes no room.
+        if let Err(Error::Denied(m)) = self.eval(&reg).check_creator(&reg.get(space)?.create) {
+            return denied(m);
+        }
+        if reg.get(space)?.events.len() + batch.len() > MAX_EVENTS {
+            // A folder may hold more than is kept.
+            self.drop_excess(&mut reg, space, &mut out)?;
+            self.outdate();
+        }
+        let s = reg.get_mut(space)?;
+        let had = s.events.len();
         for bytes in batch {
             let id = h(&bytes);
             if s.events.contains_key(&id) {
                 continue;
             }
+            let room = had + 2 * MAX_LOG;
             let r = AccessEvent::decode_verified(&bytes).and_then(|ev| {
                 if ev.space != *space {
                     return invalid("an event of another Space");
                 }
-                if s.events.len() >= MAX_EVENTS + MAX_VOID {
-                    return invalid("the Space has too many access events");
+                if s.events.len() >= room {
+                    return invalid("too many access events at once");
                 }
                 s.events.insert(id, ev);
                 s.event_bytes.insert(id, bytes);
@@ -349,56 +567,85 @@ impl KideSpaces {
         {
             let eval = self.eval(reg);
             for (id, r) in out.iter_mut().filter(|(_, r)| r.is_ok()) {
-                *r = eval.allowed(*space, id);
+                *r = eval
+                    .allowed(*space, id)
+                    .and_then(|()| eval.cites_known(*space, id));
             }
         }
-        self.want(reg, space, out);
         let s = reg.get_mut(space)?;
-        for id in out.iter().filter(|(_, r)| r.is_err()).map(|(id, _)| id) {
-            s.events.remove(id);
+        // Nor may anything stay that builds on one of them.
+        let mut on: BTreeMap<Hash, Vec<Hash>> = BTreeMap::new();
+        for (x, _) in out.iter().filter(|(_, r)| r.is_ok()) {
+            for p in &s.events[x].parents {
+                on.entry(*p).or_default().push(*x);
+            }
+        }
+        let lost = out.iter().filter(|(_, r)| r.is_err());
+        let mut lost: Vec<Hash> = lost.map(|(x, _)| *x).collect();
+        while let Some(x) = lost.pop() {
+            for x in on.remove(&x).into_iter().flatten() {
+                if out.get(&x).is_some_and(|r| r.is_ok()) {
+                    let why = "it builds on an event that is not accepted";
+                    out.insert(x, Err(Error::Unavailable(why.into())));
+                    lost.push(x);
+                }
+            }
+        }
+        let mut waits = Vec::new();
+        for (id, r) in out.iter().filter(|(_, r)| r.is_err()) {
             s.event_bytes.remove(id);
+            let ev = s.events.remove(id);
+            let ev = ev.filter(|_| matches!(r, Err(Error::Unavailable(_))));
+            waits.extend(ev.map(|e| (*e.key(), cited(&e).collect())));
         }
         self.outdate();
+        self.want(reg, space, waits, Level::Admin);
+        self.outdate();
         self.drop_excess(reg, space, out)?;
+        self.outdate(); // approvals cached there: `retry_waiting` adds snapshots
         self.retry_waiting(reg);
         Ok(())
     }
 
-    /// Notes what the events in `out` that cannot be checked yet lack, if
-    /// their signer is an admin now.
-    fn want(&self, reg: &mut Registry, space: &SpaceId, out: &Outcomes) {
-        const MOST: usize = 1024;
-        let mut wanted: Vec<Hash> = Vec::new();
+    /// Notes which of the events that `waits` cite, by who signed what cannot
+    /// be checked yet, are missing, if the signer has `level` now.
+    fn want(
+        &self,
+        reg: &mut Registry,
+        space: &SpaceId,
+        waits: Vec<(PeerKey, Vec<(SpaceId, Hash)>)>,
+        level: Level,
+    ) {
+        const MOST: usize = 256;
+        let mut wanted = Vec::new();
         {
             let eval = self.eval(reg);
-            let waits = out
-                .iter()
-                .filter(|(_, r)| matches!(r, Err(Error::Unavailable(_))));
-            for e in waits.filter_map(|(x, _)| reg.spaces.get(space)?.events.get(x)) {
+            for (key, cited) in waits {
                 let signer = Actor::Peer {
-                    key: *e.key(),
+                    key,
                     in_everyone_scope: false,
                 };
-                let admin = eval.access(&signer, *space);
-                if admin.is_ok_and(|a| a.level == Level::Admin) {
-                    let cited = e
-                        .context
-                        .iter()
-                        .flat_map(|(s, hs)| hs.iter().map(move |h| (s, h)));
-                    let missing = cited.filter(|(s, h)| {
+                if eval.access(&signer, *space).is_ok_and(|a| a.level >= level) {
+                    let missing = cited.into_iter().filter(|(s, h)| {
                         let there = reg.spaces.get(s);
                         there.is_none_or(|s| !s.events.contains_key(h))
                     });
-                    wanted.extend(missing.map(|(_, h)| *h));
+                    wanted.extend(missing.map(|(_, h)| (key, h)));
                 }
             }
         }
-        wanted.truncate(MOST.saturating_sub(reg.wanted.len()));
-        reg.wanted.extend(wanted);
+        for (key, h) in wanted {
+            let known = reg.wanted.entry((*space, key)).or_default();
+            if known.len() < MOST {
+                known.insert(h);
+            }
+        }
     }
 
-    /// Drops void events past the limits. Which ones does not depend on what
-    /// came first, and none goes that something in force needs.
+    /// Drops void events past the limits, and then new events for which the
+    /// log has no room. Up to `MAX_LOG`, which void ones go does not depend on
+    /// what came first, and none goes that something in force needs, in any
+    /// Space.
     fn drop_excess(&self, reg: &mut Registry, space: &SpaceId, out: &mut Outcomes) -> Result<()> {
         let s = reg.get(space)?;
         let size = |x: &Hash| s.event_bytes.get(x).map_or(0, |b| b.len());
@@ -406,62 +653,178 @@ impl KideSpaces {
         if s.events.len() <= MAX_VOID && all <= MAX_VOID_BYTES {
             return Ok(());
         }
-        let eval = self.eval(reg);
+        let new = |x: &Hash| out.get(x).is_some_and(|r| r.is_ok());
+        let one = |_: &Hash| 1;
+        let mut left: BTreeSet<Hash> = s.events.keys().copied().collect();
         // Until the Space can be evaluated nothing is known to be void.
-        let Ok(now) = eval.now(*space) else {
-            return Ok(());
+        let Ok(now) = self.eval(reg).now(*space) else {
+            cut_ends(
+                s,
+                &mut left,
+                s.events.len().saturating_sub(MAX_LOG),
+                &one,
+                &new,
+            );
+            let over = all.saturating_sub(4 * MAX_LOG_BYTES);
+            cut_ends(s, &mut left, over, &size, &new);
+            let drop = s.events.keys().filter(|x| !left.contains(x));
+            let drop = drop.copied().collect();
+            return self.drop_events(reg, space, drop, out);
         };
         let void = &now.void_events;
         let bytes: usize = void.iter().map(size).sum();
-        let live = s.events.len() - void.len();
-        if live > MAX_EVENTS {
-            let new = |x: &Hash| out.get(x).is_some_and(|r| r.is_ok());
-            let last = now.heads.iter().find(|x| new(x)).copied();
-            return self.drop_events(reg, space, last.into_iter().collect(), out);
+        let mut drop: BTreeSet<Hash> = BTreeSet::new();
+        if void.len() > MAX_VOID || bytes > MAX_VOID_BYTES {
+            let keep = self.kept_void(reg, space, void)?;
+            drop.extend(void.difference(&keep));
         }
-        if void.len() <= MAX_VOID && bytes <= MAX_VOID_BYTES {
-            return Ok(());
+        // An invited peer may not know the owner.
+        let mut stays = removals(s, void, self.eval(reg).owner(*space).ok(), &new);
+        // Nor does what an invitation names count, or this peer had nothing.
+        let mut named: Vec<Hash> = s.trust.heads.iter().copied().collect();
+        let mut seen = BTreeSet::new();
+        while let Some(x) = named.pop() {
+            if seen.len() >= MAX_LOG {
+                break;
+            }
+            if let Some(ev) = s.events.get(&x).filter(|_| seen.insert(x)) {
+                named.extend(&ev.parents);
+                stays.insert(x, By::Owner);
+            }
         }
-        let mut todo: Vec<Hash> = Vec::new();
-        for (id, other) in &reg.spaces {
+        left.retain(|x| !drop.contains(x));
+        // Others' removals may build on many new events, which then stay as
+        // well, up to four times as much. Past that only the owner's do.
+        let counts = |x: &Hash| !void.contains(x) && !stays.contains_key(x);
+        let others = |x: &Hash| !void.contains(x) && stays.get(x) != Some(&By::Owner);
+        // Void ones that something needs have a limit of their own, and take
+        // no room from those in force.
+        let dead = |x: &Hash| void.contains(x);
+        type Counts<'a> = &'a dyn Fn(&Hash) -> bool;
+        let limits: [(usize, usize, Counts); 3] = [
+            (MAX_LOG, 4 * MAX_LOG_BYTES, &dead),
+            (MAX_EVENTS, MAX_LOG_BYTES, &counts),
+            (MAX_LOG, 4 * MAX_LOG_BYTES, &others),
+        ];
+        for (most, most_bytes, counts) in limits {
+            let may = |x: &Hash| new(x) && counts(x);
+            let n = left.iter().filter(|x| counts(x)).count();
+            cut_ends(s, &mut left, n.saturating_sub(most), &one, &may);
+            let bytes: usize = left.iter().filter(|x| counts(x)).map(size).sum();
+            let over = bytes.saturating_sub(most_bytes);
+            cut_ends(s, &mut left, over, &size, &may);
+        }
+        let drop = s.events.keys().filter(|x| !left.contains(x));
+        let drop = drop.copied().collect();
+        self.drop_events(reg, space, drop, out)
+    }
+
+    /// Which of the events `void` of `space` stay.
+    fn kept_void(
+        &self,
+        reg: &Registry,
+        space: &SpaceId,
+        void: &BTreeSet<Hash>,
+    ) -> Result<BTreeSet<Hash>> {
+        let s = reg.get(space)?;
+        let size = |x: &Hash| s.event_bytes.get(x).map_or(0, |b| b.len());
+        let eval = self.eval(reg);
+        // Whoever has no access here has no say in what stays.
+        let mut known: BTreeMap<PeerKey, bool> = BTreeMap::new();
+        let mut insider = |key: &PeerKey| {
+            *known.entry(*key).or_insert_with(|| {
+                let who = Actor::Peer {
+                    key: *key,
+                    in_everyone_scope: false,
+                };
+                let a = eval.access(&who, *space);
+                a.is_ok_and(|a| a.role.is_some() || a.is_guest)
+            })
+        };
+        let mut needed = Vec::new(); // by events in force
+        let mut maybe = Vec::new(); // by creations that can't be checked yet
+        for (id, s) in &reg.spaces {
             let e = eval.now(*id);
-            let in_force = other
-                .events
-                .iter()
-                .filter(|(x, _)| !e.as_ref().is_ok_and(|e| e.void_events.contains(x)));
-            for (_, ev) in in_force {
-                match id == space {
-                    true => todo.extend(&ev.parents),
-                    false => todo.extend(ev.context.get(space).into_iter().flatten()),
-                }
+            let live = |x: &Hash| !e.as_ref().is_ok_and(|e| e.void_events.contains(x));
+            needed.extend(s.events.keys().filter(|x| live(x)).map(|x| (*id, *x)));
+            // Without these no one could tell whether a group's member created
+            // it. A person's own needs none.
+            if matches!(s.create.owner, IdentityId::Key(_)) {
+                continue;
+            }
+            let of = &s.create.context;
+            match eval.check_signer(&s.create) {
+                Ok(()) => needed.extend(of.iter().flat_map(|(s, hs)| hs.iter().map(|h| (*s, *h)))),
+                Err(Error::Unavailable(_)) => maybe.extend(of.get(space).map(|hs| (*id, hs))),
+                Err(_) => {}
             }
         }
-        todo.extend(void.intersection(&reg.wanted));
-        let mut keep: BTreeSet<Hash> = BTreeSet::new();
-        while let Some(x) = todo.pop() {
-            if void.contains(&x) && keep.insert(x) {
-                todo.extend(s.events.get(&x).into_iter().flat_map(|e| &e.parents));
+        let mut keep = built_on(reg, needed);
+        // By Space, what its snapshots cite and what its records lack, by
+        // insiders and by others.
+        type Cited = BTreeMap<SpaceId, BTreeSet<Hash>>;
+        let (mut own, mut first) = (Cited::new(), Cited::new());
+        for (id, s) in &reg.spaces {
+            let held = self.approvals_in(reg, id).map(|a| a.held.clone());
+            let held = held.unwrap_or_default();
+            for (_, r) in s.snapshots.iter().filter(|(x, _)| !held.contains(x)) {
+                let heads = r.access_heads.iter().filter(|_| id == space);
+                let cited = r.context.get(space).into_iter().flatten().chain(heads);
+                let some = if insider(r.key()) {
+                    &mut own
+                } else {
+                    &mut first
+                };
+                some.entry(*id).or_default().extend(cited);
             }
         }
-        let mut room = MAX_VOID.saturating_sub(keep.len());
-        let mut left = MAX_VOID_BYTES.saturating_sub(keep.iter().map(size).sum());
-        loop {
-            let before = keep.len();
-            for x in void {
-                let fits = room > 0 && size(x) <= left;
-                let placed = |p: &Hash| !void.contains(p) || keep.contains(p);
-                if fits && !keep.contains(x) && s.events[x].parents.iter().all(placed) {
+        for (id, cited) in maybe {
+            first.entry(id).or_default().extend(cited);
+        }
+        for ((id, key), wanted) in &reg.wanted {
+            let some = if insider(key) { &mut own } else { &mut first };
+            some.entry(*id).or_default().extend(wanted);
+        }
+        for some in own.values_mut().chain(first.values_mut()) {
+            some.retain(|x| void.contains(x));
+            let mut todo: Vec<Hash> = some.iter().copied().collect();
+            while let Some(x) = todo.pop() {
+                let parents = s.events.get(&x).into_iter().flat_map(|e| &e.parents);
+                todo.extend(parents.filter(|p| void.contains(p) && some.insert(**p)));
+            }
+        }
+        // Adds those that fit, each after what it builds on, and from each
+        // of `some` in turn.
+        let fill = |keep: &mut BTreeSet<Hash>, some: Vec<&BTreeSet<Hash>>| {
+            let mut room = MAX_VOID.saturating_sub(keep.len());
+            let mut left = MAX_VOID_BYTES.saturating_sub(keep.iter().map(size).sum());
+            let mut some: Vec<Vec<&Hash>> = some.into_iter().map(|s| s.iter().collect()).collect();
+            while room > 0 && !some.is_empty() {
+                some.retain_mut(|some| {
+                    some.retain(|x| !keep.contains(x));
+                    let fits = |x: &&Hash| {
+                        let placed = |p: &Hash| !void.contains(p) || keep.contains(p);
+                        size(x) <= left && s.events[*x].parents.iter().all(placed)
+                    };
+                    let Some(at) = some.iter().position(fits).filter(|_| room > 0) else {
+                        return false;
+                    };
+                    let x = some.remove(at);
                     keep.insert(*x);
                     room -= 1;
                     left -= size(x);
-                }
+                    true
+                });
             }
-            if keep.len() == before {
-                break;
-            }
-        }
-        let drop = void.difference(&keep).copied().collect();
-        self.drop_events(reg, space, drop, out)
+        };
+        // `own` has room of its own. What is left goes first to `first`.
+        let mut cited = BTreeSet::new();
+        fill(&mut cited, own.values().collect());
+        keep.retain(|x| void.contains(x));
+        keep.extend(cited);
+        fill(&mut keep, first.values().collect());
+        fill(&mut keep, vec![void]);
+        Ok(keep)
     }
 
     fn drop_events(
@@ -474,13 +837,28 @@ impl KideSpaces {
         if drop.is_empty() {
             return Ok(());
         }
-        let s = reg.get_mut(space)?;
-        for id in drop {
-            s.events.remove(&id);
-            s.event_bytes.remove(&id);
-            if let Some(r) = out.get_mut(&id) {
-                *r = denied("the log has no more room for this event");
+        let mut gone: BTreeSet<Hash> = drop.into_iter().collect();
+        // With them goes what builds on them or cites them, in any Space.
+        loop {
+            let before = gone.len();
+            for ev in reg.spaces.values().flat_map(|s| &s.events) {
+                let on = ev.1.parents.iter().copied();
+                let mut on = on.chain(cited(ev.1).map(|(_, x)| x));
+                if on.any(|x| gone.contains(&x)) {
+                    gone.insert(*ev.0);
+                }
             }
+            if gone.len() == before {
+                break;
+            }
+        }
+        reg.get(space)?;
+        for s in reg.spaces.values_mut() {
+            s.events.retain(|x, _| !gone.contains(x));
+            s.event_bytes.retain(|x, _| !gone.contains(x));
+        }
+        for (_, r) in out.iter_mut().filter(|(x, _)| gone.contains(x)) {
+            *r = denied("the log has no more room for this event");
         }
         self.outdate();
         Ok(())
@@ -593,6 +971,7 @@ impl KideSpaces {
             out.insert(id, r.map(|_| ()));
         }
         let mut stored = Vec::new();
+        let mut waits = Vec::new();
         {
             let eval = self.eval(reg);
             // Parents first.
@@ -617,6 +996,11 @@ impl KideSpaces {
                 if r.is_ok() {
                     known.insert(x, rec);
                     stored.push((x, bytes));
+                } else if let Err(Error::Unavailable(_)) = r {
+                    let heads = rec.access_heads.iter().map(|h| (*space, *h));
+                    let above = rec.context.iter();
+                    let above = above.flat_map(|(s, hs)| hs.iter().map(|h| (*s, *h)));
+                    waits.push((*rec.key(), heads.chain(above).collect()));
                 }
                 out.insert(x, r);
             }
@@ -624,6 +1008,7 @@ impl KideSpaces {
         let s = reg.get_mut(space)?;
         s.snapshots = known;
         s.snapshot_bytes.extend(stored.iter().cloned());
+        self.want(reg, space, waits, Level::Edit);
         let new: Vec<Hash> = stored.into_iter().map(|(x, _)| x).collect();
         for x in self.excess_held(reg, space, &new)? {
             let s = reg.get_mut(space)?;
@@ -711,13 +1096,41 @@ impl KideSpaces {
             let theirs = |_: &PeerKey, d: Option<&PeerKey>| d == Some(&device);
             let mut seen = Heads::new();
             for (id, s) in reg.spaces.iter().filter(|(_, s)| s.signed_by(&theirs)) {
-                self.vouch(&reg, id, s, &mut seen);
+                let last = self.last_by(&reg, id, s, &device);
+                seen.extend((!last.is_empty()).then_some((*id, last)));
             }
+            shorten(&mut seen, MAX_SEEN_BY_DEVICE);
             (reg.devices.last(&key), seen)
         };
         let op = DeviceOp::Remove { seen };
         let (_, bytes, _) = DeviceRecord::sign(device, op, last, at, person)?;
         self.ingest_device(&bytes)
+    }
+
+    /// The last events that `device` signed in Space `id`, and its snapshots
+    /// that are not held. They stand for what they build on.
+    fn last_by(
+        &self,
+        reg: &Registry,
+        id: &SpaceId,
+        s: &StoredSpace,
+        device: &PeerKey,
+    ) -> Vec<Hash> {
+        let by = |d: &Option<PeerKey>| d.as_ref() == Some(device);
+        let mut out = Vec::new();
+        // Also void ones: what made them so may be undone.
+        let of = s.events.iter().filter(|(_, ev)| by(&ev.device));
+        let of = of.map(|(x, _)| *x).collect();
+        out.extend(tops(of, &|x| s.events.get(x).map(|e| &e.parents)));
+        if let Ok(a) = self.approvals_in(reg, id) {
+            let of = s.snapshots.iter().filter(|(_, r)| by(&r.device));
+            let of = of.map(|(x, _)| *x).filter(|x| !a.held.contains(x));
+            out.extend(tops(of.collect(), &|x| {
+                s.snapshots.get(x).map(|r| &r.parents)
+            }));
+        }
+        out.sort();
+        out
     }
 
     /// Adds what is in force in `id` to `seen`. A Space that cannot be
@@ -830,6 +1243,7 @@ impl KideSpaces {
             RuleOp::GuestSet { .. }
             | RuleOp::GuestRemove { .. }
             | RuleOp::SetAccessMode { .. }
+            | RuleOp::MovedTo(_)
             | RuleOp::SetParent(_) => None,
             _ => return Heads::new(),
         };
@@ -972,7 +1386,7 @@ impl Spaces for KideSpaces {
             let reg = self.read_reg();
             reg.get(space)?;
             let eval = self.eval(&reg);
-            let heads = eval.now(*space)?.heads.iter().copied().collect();
+            let heads: Vec<Hash> = eval.now(*space)?.heads.iter().copied().collect();
             let context = match op {
                 RuleOp::SetParent(Some(p)) if eval.closes_circle(*space, p) => {
                     return invalid("this parent inherits from the Space itself");
@@ -980,7 +1394,11 @@ impl Spaces for KideSpaces {
                 RuleOp::SetParent(Some(p)) => eval.move_context(*space, p)?,
                 _ => eval.context(*space, true, false)?,
             };
-            (heads, context, self.seen_by(&reg, space, &op))
+            let mut seen = self.seen_by(&reg, space, &op);
+            let used: usize = context.values().map(|l| size_of(l)).sum();
+            let used = used + size_of(&heads) + 2 * MAX_OP_BYTES;
+            shorten(&mut seen, MAX_EVENT_BYTES.saturating_sub(used));
+            (heads, context, seen)
         };
         let (_ev, bytes, _id) =
             AccessEvent::sign_with(*space, heads, context, seen, at, op, signer)?;

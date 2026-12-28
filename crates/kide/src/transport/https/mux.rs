@@ -5,7 +5,7 @@ use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::sync::{
-    MutexGuard,
+    MutexGuard, OnceLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -15,6 +15,8 @@ use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 pub(super) const CHUNK: usize = 64 << 10;
 const STREAMS: usize = 64;
 const QUEUE: usize = 16;
+/// How long to read on after a failed write.
+const DRAIN: std::time::Duration = std::time::Duration::from_secs(1);
 pub(super) const PATH: usize = 4096;
 type Incoming = asynchronous::Sender<std::result::Result<Vec<u8>, String>>;
 
@@ -27,7 +29,8 @@ pub(super) struct Connection {
     out: asynchronous::Sender<Vec<u8>>,
     stop: Notify,
     closed: AtomicBool,
-    why: Mutex<String>,
+    /// Why it closed: the first reason known, for both halves.
+    why: OnceLock<String>,
     next: AtomicU64,
     opening: Mutex<()>,
     slots: Arc<tokio::sync::Semaphore>,
@@ -43,6 +46,10 @@ impl Connection {
         let c = self.clone();
         Box::new(move || c.close())
     }
+    fn why(&self) -> io::Error {
+        let why = self.why.get().map_or("HTTPS connection closed", |w| w);
+        io::Error::other(why.to_owned())
+    }
     pub(super) fn closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
@@ -53,7 +60,7 @@ impl Connection {
         let start = std::time::Instant::now();
         loop {
             if self.closed() {
-                return Err(io::Error::other(lock(&self.why).clone()));
+                return Err(self.why());
             }
             match self.out.try_send(msg) {
                 Ok(()) => return Ok(()),
@@ -61,6 +68,7 @@ impl Connection {
                     msg = m;
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
+                Err(asynchronous::error::TrySendError::Closed(_)) => return Err(self.why()),
                 _ => {
                     self.close();
                     return Err(io::ErrorKind::TimedOut.into());
@@ -154,7 +162,7 @@ impl Read for Reader {
                     Ok(Some(Err(reason))) => return Err(io::Error::other(reason)),
                     Err(_) => return Err(io::ErrorKind::TimedOut.into()),
                     Ok(None) if self.conn.closed() => {
-                        return Err(io::Error::other(lock(&self.conn.why).clone()));
+                        return Err(self.conn.why());
                     }
                     Ok(None) => return Ok(0),
                 },
@@ -203,7 +211,7 @@ where
         out: tx,
         stop: Notify::new(),
         closed: AtomicBool::new(false),
-        why: Mutex::new("HTTPS connection closed".into()),
+        why: OnceLock::new(),
         next: AtomicU64::new(1),
         opening: Mutex::new(()),
         slots: Arc::new(tokio::sync::Semaphore::new(STREAMS - 1)),
@@ -215,7 +223,7 @@ where
     rt.spawn(async move {
         let result = run(ws, rx, &c, serve, weak_rt).await;
         if let Err(e) = result {
-            *lock(&c.why) = e.to_string();
+            let _ = c.why.set(e.to_string());
         }
         c.close();
     });
@@ -282,17 +290,18 @@ where
                     let Some(runtime) = rt.upgrade() else {
                         return Ok(());
                     };
-                    let (r, w) = c.stream(id, runtime)?;
                     let slot =
                         c.slots.clone().try_acquire_owned().map_err(|_| {
                             Error::Unavailable("HTTPS reverse session limit".into())
                         })?;
+                    let (r, w) = c.stream(id, runtime)?;
                     let (serve, path) = (serve.clone(), path.to_owned());
                     std::thread::spawn(move || {
-                        let _slot = slot;
-                        if let Some(served) = serve(&path) {
-                            super::server::serve(r, w, served, None);
+                        match serve(&path) {
+                            Some(served) => super::server::serve(r, w, served, None),
+                            None => drop((r, w)),
                         }
+                        drop(slot); // last: closing a stream may wait
                     });
                 }
                 1 if !body.is_empty() => {
@@ -310,9 +319,16 @@ where
                 3 if body.len() <= PATH => {
                     let reason = std::str::from_utf8(body)
                         .map_err(|_| Error::Protocol("HTTPS refusal is not UTF-8".into()))?;
+                    if id == 0 {
+                        // It ends the connection, which the writer may notice first.
+                        let _ = c.why.set(reason.to_owned());
+                    }
                     let tx = lock(&c.streams).remove(&id);
                     if let Some(tx) = tx {
                         let _ = timeout(TIMEOUT, tx.send(Err(reason.to_owned()))).await;
+                    }
+                    if id == 0 {
+                        return Ok(());
                     }
                 }
                 _ => return Err(Error::Protocol("HTTPS envelope tag/payload".into())),
@@ -320,10 +336,24 @@ where
         }
         Ok(())
     };
-    let result =
-        tokio::select! { r = writer => r, r = reader => r, _ = c.stop.notified() => Ok(()) };
-    // Deliver queued refusals before the TLS socket is dropped.
-    let _ = timeout(TIMEOUT, async {
+    let result = {
+        tokio::pin!(reader);
+        tokio::select! {
+            r = writer => {
+                if r.is_err() {
+                    // The peer is gone; why may still wait to be read.
+                    let _ = timeout(DRAIN, &mut reader).await;
+                }
+                r
+            }
+            r = &mut reader => r,
+            _ = c.stop.notified() => Ok(()),
+        }
+    };
+    // Deliver queued refusals before the TLS socket is dropped; to a peer
+    // that broke the session, only what it takes at once.
+    let limit = if result.is_ok() { TIMEOUT } else { DRAIN };
+    let _ = timeout(limit, async {
         while let Ok(msg) = out.try_recv() {
             sink.send(Message::Binary(msg.into())).await?;
         }
@@ -355,7 +385,48 @@ pub(super) fn runtime(r: &Reader) -> std::sync::Weak<Runtime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{DuplexStream, ReadBuf};
     use tokio_tungstenite::tungstenite::protocol::Role;
+
+    /// A client's end, whose server has refused it with "no" and gone.
+    fn refused(rt: &Arc<Runtime>) -> (Arc<Connection>, Reader, Writer) {
+        let (client, mut peer) = rt.block_on(async {
+            let (a, b) = tokio::io::duplex(4096);
+            (
+                WebSocketStream::from_raw_socket(a, Role::Client, Some(ws_config())).await,
+                WebSocketStream::from_raw_socket(b, Role::Server, Some(ws_config())).await,
+            )
+        });
+        let refusal = [&[3, 0, 0, 0, 0, 0, 0, 0, 0], &b"no"[..]].concat();
+        rt.block_on(peer.send(Message::Binary(refusal.into())))
+            .unwrap();
+        drop(peer); // without a Close, which is an error of its own
+        start(client, rt, None).unwrap()
+    }
+
+    #[test]
+    fn a_write_after_a_refusal_gives_its_reason() {
+        let rt = super::super::runtime().unwrap();
+        let (conn, mut reader, mut writer) = refused(&rt);
+        while !conn.closed() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(writer.write(b"x").unwrap_err().to_string(), "no");
+        assert_eq!(reader.read(&mut [0; 1]).unwrap_err().to_string(), "no");
+    }
+
+    #[test]
+    fn a_failed_write_does_not_hide_a_refusal() {
+        let rt = super::super::runtime().unwrap();
+        for _ in 0..200 {
+            // The write and the refusal race, so once shows little.
+            let (_conn, mut reader, mut writer) = refused(&rt);
+            let _ = writer.write(b"x");
+            assert_eq!(reader.read(&mut [0; 1]).unwrap_err().to_string(), "no");
+        }
+    }
 
     #[test]
     fn malformed_envelopes_and_unsolicited_reverse_streams_end_connections() {
@@ -380,6 +451,106 @@ mod tests {
                 .unwrap();
             let e = reader.read(&mut [0; 1]).unwrap_err();
             assert!(e.to_string().contains("protocol error:"), "{e}");
+        }
+    }
+
+    /// A connection whose writes fail or, `stuck`, never end.
+    struct Deaf {
+        io: DuplexStream,
+        stuck: bool,
+    }
+
+    impl AsyncRead for Deaf {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.io).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for Deaf {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            match self.stuck {
+                true => Poll::Pending,
+                false => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            }
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The server opens streams without end, of paths the client does not
+    /// serve. No more than the limit get a thread, and the end comes soon.
+    #[test]
+    fn a_flood_of_reverse_streams_is_bounded() {
+        for stuck in [false, true] {
+            let rt = super::super::runtime().unwrap();
+            let (client, mut peer) = rt.block_on(async {
+                let (io, b) = tokio::io::duplex(1 << 20);
+                (
+                    WebSocketStream::from_raw_socket(
+                        Deaf { io, stuck },
+                        Role::Client,
+                        Some(ws_config()),
+                    )
+                    .await,
+                    WebSocketStream::from_raw_socket(b, Role::Server, Some(ws_config())).await,
+                )
+            });
+            let route: Route = Arc::new(|_| None);
+            let (conn, _reader, mut writer) = start(client, &rt, Some(route)).unwrap();
+            let start = std::time::Instant::now();
+            writer.write_all(b"x").unwrap();
+            rt.spawn(async move {
+                for id in 1..20_000u64 {
+                    let open = [&[0][..], &id.to_le_bytes(), b"/p"].concat();
+                    if peer.send(Message::Binary(open.into())).await.is_err() {
+                        break;
+                    }
+                }
+                std::future::pending::<()>().await;
+            });
+            // Both ends of a stream hold the runtime until they are closed.
+            let mut most = 0;
+            while !conn.closed() {
+                assert!(start.elapsed() < 3 * DRAIN, "stuck: {stuck}");
+                most = most.max(Arc::strong_count(&rt));
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(most <= 2 * STREAMS + 8, "stuck: {stuck}, {most} ends");
+        }
+    }
+
+    #[test]
+    fn a_refusal_ends_the_connection() {
+        let rt = super::super::runtime().unwrap();
+        let (client, mut peer) = rt.block_on(async {
+            let (a, b) = tokio::io::duplex(4096);
+            (
+                WebSocketStream::from_raw_socket(a, Role::Client, Some(ws_config())).await,
+                WebSocketStream::from_raw_socket(b, Role::Server, Some(ws_config())).await,
+            )
+        });
+        let (conn, mut reader, _writer) = start(client, &rt, None).unwrap();
+        let refusal = [&[3, 0, 0, 0, 0, 0, 0, 0, 0], &b"no"[..]].concat();
+        rt.block_on(peer.send(Message::Binary(refusal.into())))
+            .unwrap();
+        let e = reader.read(&mut [0; 1]).unwrap_err();
+        assert_eq!(e.to_string(), "no");
+        let start = std::time::Instant::now();
+        while !conn.closed() {
+            assert!(start.elapsed() < DRAIN, "still open");
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
 }

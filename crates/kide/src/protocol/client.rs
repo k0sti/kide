@@ -32,8 +32,8 @@ pub enum Event {
 enum Phase {
     New,
     Greeting,
-    /// Waiting for the server to prove its key; its root and challenge.
-    Proving(Hash, [u8; 32]),
+    /// Waiting for the server to prove its key; its Hello.
+    Proving(Greeting),
     Ready,
     Closed,
 }
@@ -134,13 +134,17 @@ impl Client {
         self.agreed
     }
 
-    /// Sends Hello with this device's root; once, first.
+    /// Sends Hello with this device's root; once, first. A server that has yet
+    /// to prove its key is sent a zero root.
     pub fn hello(&mut self, root: &Hash) -> Result<()> {
         if self.phase != Phase::New {
             return protocol("a second Hello");
         }
-        let challenge = self.expects.map_or([0; 32], |e| e.1);
-        self.send(&Msg::Hello(Greeting::new(*root, self.format, challenge)))?;
+        let (root, challenge) = match self.expects {
+            Some((_, challenge)) => (Hash::ZERO, challenge),
+            None => (*root, [0; 32]),
+        };
+        self.send(&Msg::Hello(Greeting::new(root, self.format, challenge)))?;
         self.phase = Phase::Greeting;
         Ok(())
     }
@@ -231,7 +235,7 @@ impl Client {
     /// No common protocol version or another folder format is
     /// `Incompatible`, and a challenge without a key `Invalid`; both queue
     /// Bye. A server that does not prove the key expected of it is `Invalid`,
-    /// before its root is told. An unexpected or malformed message is `Protocol`.
+    /// before anything of its Hello counts. An unexpected or malformed message is `Protocol`.
     pub fn receive(&mut self, bytes: &[u8]) -> Result<Vec<Event>> {
         self.decoder.push(bytes);
         let mut events = Vec::new();
@@ -285,35 +289,37 @@ impl Client {
         key == want && verify_server(key, server, mine, sig)
     }
 
-    /// The server's Hello is accepted: answers its challenge, if any.
-    fn greeted(&mut self, root: Hash, challenge: &[u8; 32]) -> Result<Option<Event>> {
-        if *challenge != [0; 32] {
-            self.answer(challenge)?;
+    /// The server's Hello counts: agrees on a version and answers its
+    /// challenge, if any.
+    fn greeted(&mut self, theirs: &Greeting) -> Result<Option<Event>> {
+        let mine = Greeting::new(Hash::ZERO, self.format, [0; 32]);
+        let agreed = agree(&mine, theirs);
+        if agreed.is_err() {
+            self.bye()?;
+        }
+        self.agreed = Some(agreed?);
+        if theirs.challenge != [0; 32] {
+            self.answer(&theirs.challenge)?;
         }
         self.phase = Phase::Ready;
-        Ok(Some(Event::Hello(root)))
+        Ok(Some(Event::Hello(theirs.root)))
     }
 
     fn handle(&mut self, m: Msg) -> Result<Option<Event>> {
         if self.phase == Phase::Greeting {
             return match m {
                 Msg::Hello(theirs) => {
-                    let mine = Greeting::new(Hash::ZERO, self.format, [0; 32]);
-                    let agreed = agree(&mine, &theirs);
-                    if agreed.is_err() {
-                        self.bye()?;
-                    }
-                    self.agreed = Some(agreed?);
                     if self.expects.is_some() {
-                        self.phase = Phase::Proving(theirs.root, theirs.challenge);
+                        self.phase = Phase::Proving(theirs);
                         return Ok(None);
                     }
-                    self.greeted(theirs.root, &theirs.challenge)
+                    self.greeted(&theirs)
                 }
                 m => protocol(format!("expected Hello, got {}", brief(&m))),
             };
         }
-        if let Phase::Proving(root, challenge) = self.phase {
+        if let Phase::Proving(theirs) = &self.phase {
+            let theirs = *theirs;
             return match m {
                 Msg::Auth { key, sig } => {
                     if !self.is_expected(&key, &sig) {
@@ -322,7 +328,7 @@ impl Client {
                             "the server did not prove the key of the configured device".into(),
                         ));
                     }
-                    self.greeted(root, &challenge)
+                    self.greeted(&theirs)
                 }
                 m => protocol(format!("expected Auth, got {}", brief(&m))),
             };

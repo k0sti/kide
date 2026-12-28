@@ -858,7 +858,7 @@ fn offline_edit_revocation_forwarding_and_spoof_rejection() {
         "spoofed forwarded edit must be refused"
     );
 
-    // 5. Post-revocation edit citing H2 is rejected; rewinding access_heads from a post-H2 parent is rejected.
+    // 5. Post-revocation edit citing H2 is rejected; one that leaves out H2 on top of a later snapshot is held.
     let sign = |parents, heads, at| {
         let changes = vec![h(b"anything")];
         SnapshotRecord::sign(sid, parents, heads, Heads::new(), changes, at, &ed).unwrap()
@@ -866,7 +866,7 @@ fn offline_edit_revocation_forwarding_and_spoof_rejection() {
     let (_, bad_snap_h2, _) = sign(vec![], vec![h2], 30);
     assert!(bob_spaces.ingest_snapshot(&bad_snap_h2).is_err());
 
-    // Alice records a post-H2 snapshot S_post on Bob; Ed cannot descend from S_post while rewinding to H1.
+    // Alice records a post-H2 snapshot S_post on Bob; Ed descends from S_post while rewinding to H1.
     fs::write(bob_dir.root.join("post.md"), "post-revocation\n").unwrap();
     let (_, _, post_snap_id) = {
         let head = scan_folder(&mut bob_dir);
@@ -874,11 +874,12 @@ fn offline_edit_revocation_forwarding_and_spoof_rejection() {
         let signed = bob_spaces.sign_snapshot(&sid, &entries, 31, &bob);
         signed.unwrap().unwrap()
     };
-    let (_, rewind_snap, _) = sign(vec![post_snap_id], vec![h1], 32);
-    assert!(
-        bob_spaces.ingest_snapshot(&rewind_snap).is_err(),
-        "cannot rewind access_heads behind parent snapshot"
-    );
+    let (_, rewind_snap, rewind_id) = sign(vec![post_snap_id], vec![h1], 32);
+    let before = bob_spaces.approvals(&sid).unwrap().changes.clone();
+    bob_spaces.ingest_snapshot(&rewind_snap).unwrap();
+    let after = bob_spaces.approvals(&sid).unwrap();
+    assert!(after.held.contains(&rewind_id), "waits for an admin");
+    assert_eq!(after.changes, before);
 }
 
 #[test]
@@ -2042,6 +2043,41 @@ fn a_case_variant_of_the_settings_directory() {
     assert!(on(CREATE_PATH));
 }
 
+/// Alice took back two things while the log was full. A new peer that gets it
+/// all at once keeps both, and everything else.
+#[test]
+fn a_full_log_arrives_whole() {
+    if std::env::var_os("KIDE_FULL").is_none() {
+        return;
+    }
+    let (alice, b) = (signer(50), signer(51));
+    let c = signer(52);
+    let mut s = Shared::new("full", &[(&b, Role::Admin), (&c, Role::Editor)]);
+    let dir = s.dir.root.join(ACCESS_DIR);
+    let write = |parents: &[Hash], op: RuleOp, by: &KeySigner| {
+        let e = AccessEvent::sign(s.id, parents.to_vec(), 14, op, by).unwrap();
+        fs::write(dir.join(format!("{}.event", e.2.to_hex())), e.1).unwrap();
+        e.2
+    };
+    let public = |read_only| RuleOp::SetPublic { read_only };
+    let start = s.spaces.evaluated(&s.id).unwrap().heads.clone();
+    let start: Vec<Hash> = start.iter().copied().collect();
+    let open = write(&start, public(true), &alice);
+    let mut top = open;
+    for k in 0..4093 {
+        let key = format!("k{}", k % 9);
+        top = write(&[top], RuleOp::SetAppMeta { key, value: None }, &b);
+    }
+    write(&[open], public(false), &alice);
+    let key = c.public_key();
+    write(&[open], RuleOp::MemberRemove { key }, &alice);
+    scan_folder(&mut s.dir);
+    let q = s.peer("new");
+    let e = q.0.evaluated(&s.id).unwrap();
+    assert_eq!((e.public_read, e.valid_events.len()), (false, 4098));
+    assert_eq!(level(&q.0, &s.id, &c), Ok(Level::None));
+}
+
 /// `person`'s new device `key`, on the FIPS node of `node`.
 fn on_node(sp: &KideSpaces, person: &KeySigner, key: u8, node: Option<&KeySigner>) -> KeySigner {
     let (device, scope) = (signer(key), DeviceScope::Write);
@@ -2146,8 +2182,11 @@ fn devices_of_members_connect_over_fips() {
     let mut open = client(&phone).connect(&addr).unwrap();
     let root = open.hello(&Hash([0; 32])).unwrap();
     let file = read_manifest(&*s.dir.store, &head).unwrap()[0].version;
+    assert!(open.get(&[root]).unwrap()[0].is_ok()); // proves its key
+    let mut late = client(&phone).connect(&addr).unwrap();
+    late.hello(&Hash([0; 32])).unwrap();
     spaces.remove_device(phone.public_key(), 16, &bob).unwrap();
-    assert!(open.get(&[root]).unwrap()[0].is_ok(), "sent in Hello");
+    assert!(late.get(&[root]).is_err(), "removed before its proof");
     assert!(open.get(&[file]).unwrap()[0].is_err());
     assert!(!may(&phone));
     on(&tablet_node);
@@ -2163,4 +2202,70 @@ fn devices_of_members_connect_over_fips() {
         )
         .unwrap();
     assert!(!may(&tablet));
+}
+
+/// mal, an admin, serves a false event and one that builds on it.
+fn orphan(own: bool) {
+    let (alice, mal) = (signer(50), signer(54));
+    let s = Shared::new("orphan", &[(&mal, Role::Admin)]);
+    let (mut m, mut b) = (s.peer("mal"), s.peer("bob"));
+    let other =
+        b.0.create_space(
+            CreateSpace {
+                owner: IdentityId::Key(alice.public_key()),
+                parent: None,
+                nonce: [9; 16],
+                created_at: 1,
+            },
+            &alice,
+        )
+        .unwrap();
+    let on = if own { s.id } else { other };
+    let top: Vec<Hash> =
+        m.0.evaluated(&s.id)
+            .unwrap()
+            .heads
+            .iter()
+            .copied()
+            .collect();
+    let sign = |p: Vec<Hash>, cx: Heads| {
+        AccessEvent::sign_with(
+            s.id,
+            p,
+            cx,
+            Heads::new(),
+            9,
+            RuleOp::SetPublic { read_only: false },
+            &mal,
+        )
+        .unwrap()
+    };
+    let x = sign(top, Heads::from([(on, vec![h(b"nothing")])]));
+    let y = sign(vec![x.2], Heads::new());
+    for e in [&x, &y] {
+        fs::write(
+            m.1.root
+                .join(format!("{ACCESS_DIR}/{}.event", e.2.to_hex())),
+            &e.1,
+        )
+        .unwrap();
+    }
+    scan_folder(&mut m.1);
+    assert!(b.0.evaluated(&s.id).is_ok());
+    s.pull(&m, &mut b);
+    s.pull(&m, &mut b);
+    let key = mal.public_key();
+    b.0.apply_rule(&s.id, 20, RuleOp::MemberRemove { key }, &alice)
+        .unwrap();
+    let again = KideSpaces::new();
+    again.load_folder(&b.1.root).unwrap();
+    assert!(again.evaluated(&s.id).is_ok());
+}
+
+/// Neither is taken, and the Space goes on; also where the first cites a
+/// state of the Space itself.
+#[test]
+fn nothing_stays_that_builds_on_a_refused_event() {
+    orphan(false);
+    orphan(true);
 }

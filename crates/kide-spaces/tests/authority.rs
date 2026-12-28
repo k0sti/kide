@@ -105,12 +105,11 @@ fn meta(k: u32) -> RuleOp {
 fn the_owner_of_a_personal_space_stays() {
     let (a, k, v) = (signer(1), signer(2), signer(3));
     let sp = KideSpaces::new();
-    let g = group(&sp, &[&a, &k], 1);
+    let g = group(&sp, &[&k, &a], 1);
     sp.apply_rule(&g, 2, add(&v, Role::Editor), &a).unwrap();
     let c = own(&sp, &k, 7);
     sp.apply_rule(&c, 4, to(Some(g)), &k).unwrap();
     assert_eq!(lv(&sp, &c, &v), Ok(Level::Edit));
-    sp.apply_rule(&g, 6, remove(&k), &a).unwrap();
     assert_eq!(lv(&sp, &c, &k), Ok(Level::Admin));
     sp.apply_rule(&c, 7, PRIVATE, &a).unwrap();
     for op in [remove(&k), add(&k, Role::Viewer)] {
@@ -121,51 +120,9 @@ fn the_owner_of_a_personal_space_stays() {
     assert_eq!(lv(&sp, &c, &a), Ok(Level::None));
 }
 
-/// Signatures do not tell what came first, so no one is told that a senior
-/// admin is gone who could still come back.
+/// Had the removal of the owner been let in, a backdated one would undo it.
 #[test]
-fn no_one_removes_a_more_senior_admin() {
-    let (a, b, d) = (signer(1), signer(2), signer(3));
-    let sp = KideSpaces::new();
-    let g = group(&sp, &[&a], 1);
-    sp.apply_rule(&g, 2, add(&b, Role::Admin), &a).unwrap();
-    sp.apply_rule(&g, 3, add(&d, Role::Admin), &a).unwrap();
-    for op in [
-        remove(&a),
-        add(&a, Role::Viewer),
-        RuleOp::RoleSet {
-            key: a.public_key(),
-            role: Role::Editor,
-        },
-    ] {
-        assert!(sp.apply_rule(&g, 4, op, &b).is_err());
-    }
-    assert!(
-        sp.apply_rule(&g, 4, remove(&b), &d).is_err(),
-        "b came first"
-    );
-    // Nor by taking away what the rights rest on.
-    let c = child(&sp, g, &a);
-    let theirs = sp
-        .create_group(vec![b.public_key()], None, [9; 16], 1, &b)
-        .unwrap();
-    assert!(sp.apply_rule(&c, 5, to(Some(theirs)), &b).is_err());
-    let t = child(&sp, theirs, &b);
-    sp.apply_rule(&t, 5, PRIVATE, &b).unwrap();
-    sp.apply_rule(&t, 6, add(&d, Role::Admin), &b).unwrap();
-    assert!(sp.apply_rule(&t, 7, remove(&b), &d).is_err());
-    // Seniors remove juniors, and anyone leaves.
-    sp.apply_rule(&g, 8, remove(&d), &b).unwrap();
-    sp.apply_rule(&g, 9, remove(&b), &b).unwrap();
-    assert_eq!(
-        (lv(&sp, &g, &a), lv(&sp, &g, &b)),
-        (Ok(Level::Admin), Ok(Level::None))
-    );
-}
-
-/// Had the removal of the founder been let in, a backdated one would undo it.
-#[test]
-fn a_founder_does_not_return_because_they_never_left() {
+fn an_owner_does_not_return_because_they_never_left() {
     let (a, b) = (signer(1), signer(2));
     let sp = KideSpaces::new();
     let g = group(&sp, &[&b], 1);
@@ -177,35 +134,6 @@ fn a_founder_does_not_return_because_they_never_left() {
     sp.ingest_access_event(&late.0).unwrap();
     assert_eq!(
         (lv(&sp, &g, &a), lv(&sp, &g, &b)),
-        (Ok(Level::None), Ok(Level::Admin))
-    );
-}
-
-/// An admin of the parent recovers a private Space from someone who made it
-/// private and has left the parent since.
-#[test]
-fn a_parent_admin_outranks_who_is_only_on_the_list() {
-    let (a, b, d) = (signer(1), signer(2), signer(3));
-    let sp = KideSpaces::new();
-    let g = group(&sp, &[&a], 1);
-    sp.apply_rule(&g, 2, add(&b, Role::Admin), &a).unwrap();
-    sp.apply_rule(&g, 3, add(&d, Role::Admin), &a).unwrap();
-    let c = child(&sp, g, &a);
-    sp.apply_rule(&c, 4, PRIVATE, &b).unwrap();
-    sp.apply_rule(&g, 5, remove(&b), &a).unwrap();
-    assert_eq!(lv(&sp, &c, &b), Ok(Level::Admin));
-    sp.apply_rule(
-        &c,
-        6,
-        RuleOp::AdminRecover {
-            reason: "left".into(),
-        },
-        &d,
-    )
-    .unwrap();
-    sp.apply_rule(&c, 7, remove(&b), &d).unwrap();
-    assert_eq!(
-        (lv(&sp, &c, &b), lv(&sp, &c, &d)),
         (Ok(Level::None), Ok(Level::Admin))
     );
 }
@@ -244,9 +172,9 @@ fn former_parent_admin_returns() {
     assert_eq!(lv(&sp, &c, &b), Ok(Level::None));
 }
 
-/// b, removed from g and from c's own list, makes itself senior with a void event.
+/// b, removed from g and from c's own list, comes back by a void event.
 #[test]
-fn void_event_gives_seniority() {
+fn a_void_event_gives_no_rights() {
     let (a, b) = (signer(1), signer(2));
     let sp = KideSpaces::new();
     let g = group(&sp, &[&a, &b], 1);
@@ -271,12 +199,12 @@ fn void_event_gives_seniority() {
 
 /// A live event on top of a void one: what cites both is judged with the void one in force.
 #[test]
-fn void_ancestor_stops_a_senior_admin() {
+fn void_ancestor_stops_no_admin() {
     let (a, b, d, f) = (signer(1), signer(2), signer(3), signer(4));
     let sp = KideSpaces::new();
     let g = group(&sp, &[&a], 1);
     sp.apply_rule(&g, 2, add(&b, Role::Admin), &a).unwrap();
-    sp.apply_rule(&g, 3, add(&d, Role::Admin), &a).unwrap();
+    sp.apply_rule(&g, 3, add(&d, Role::Admin), &b).unwrap();
     let e = sp.apply_rule(&g, 3, add(&f, Role::Admin), &a).unwrap();
     // b's late event reaches f before a's removal of b does
     let bad = ev(g, &[e], Heads::new(), remove(&d), &b);
