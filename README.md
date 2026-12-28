@@ -87,7 +87,7 @@ Plain TCP (`transport = plain`) is unauthenticated and for local testing only.
 
 ```
 cargo build -p kide -p kide-cli             # the library and the program
-cargo test -p kide -p kide-cli              # the light suite, a few seconds
+cargo test -p kide -p kide-cli -p kide-spaces # the light suite, a few seconds
 ```
 
 The full suite needs the Nix shell: release-mode and heavy tests, clippy for native and `wasm32`, formatting, the Python reference and the browser tests in headless Chromium.
@@ -104,11 +104,12 @@ cd crates/kide && ./ci.sh
 | `crates/kide/` | The `kide` library, `SPEC.md`, and `reference/kide_ref.py`, the Python reference that generates the spec's test vectors |
 | `crates/kide-cli/` | `kide-cli`: the `kide` program and its daemon |
 | `crates/kide-web/` | `kide-web`: Kide in the browser (WebTransport, OPFS) through wasm-bindgen; browser test support under `tests/` |
+| `crates/kide-spaces/` | `kide-spaces`: optional Spaces above Kide, still experimental: signed members, roles and device lists that decide who may read, write and connect |
 | `crates/kide/examples/` | `two_folders` (library basics) |
 
 ## Contributing and security
 
-See [DESIGN.md](DESIGN.md) for the design choices. See [CONTRIBUTING.md](CONTRIBUTING.md) for the rules the code follows and the sign-off on commits. To report a vulnerability, see [SECURITY.md](SECURITY.md).
+See [the specification](crates/kide/SPEC.md) for the implemented format and protocol. See [CONTRIBUTING.md](CONTRIBUTING.md) for the rules the code follows and the sign-off on commits. To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## License
 

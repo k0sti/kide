@@ -1,5 +1,7 @@
-//! The Nostr-key challenge of §4.2: a client proves it holds a key by a
-//! BIP-340 signature over the server's name and the server's challenge.
+//! The Nostr-key challenges of §4.2: a client proves it holds a key by a
+//! BIP-340 signature over the server's name and the server's challenge, and,
+//! where the transport does not authenticate the server, so does the server
+//! over the client's.
 
 use crate::error::{Result, invalid};
 use crate::hash::{Hash, h};
@@ -31,7 +33,16 @@ impl Secret {
 
     /// The signature that answers `challenge` from the server `name`.
     pub fn answer(&self, name: &str, challenge: &[u8; 32]) -> Result<[u8; 64]> {
-        let d = digest(name, challenge)?;
+        self.sign(&digest(name, challenge)?)
+    }
+
+    /// The signature by which the server `name` answers a client's
+    /// `challenge`; never valid as a client's answer.
+    pub fn prove(&self, name: &str, challenge: &[u8; 32]) -> Result<[u8; 64]> {
+        self.sign(&message(SERVER, name, challenge)?)
+    }
+
+    fn sign(&self, d: &Hash) -> Result<[u8; 64]> {
         // Zero auxiliary randomness is allowed by BIP-340: the nonce still
         // depends on the secret key and the message.
         match self.0.sign_raw(&d.0, &[0; 32]) {
@@ -41,13 +52,20 @@ impl Secret {
     }
 }
 
+const CLIENT: &[u8] = b"kide auth\0";
+const SERVER: &[u8] = b"kide serve\0";
+
 /// What a client signs: H("kide auth" ‖ 0 ‖ name ‖ 0 ‖ challenge). A name
 /// holding a NUL byte is `Invalid`.
 pub fn digest(name: &str, challenge: &[u8; 32]) -> Result<Hash> {
+    message(CLIENT, name, challenge)
+}
+
+fn message(role: &[u8], name: &str, challenge: &[u8; 32]) -> Result<Hash> {
     if name.as_bytes().contains(&0) {
         return invalid("a server name with a NUL byte");
     }
-    let mut m = b"kide auth\0".to_vec();
+    let mut m = role.to_vec();
     m.extend(name.as_bytes());
     m.push(0);
     m.extend(challenge);
@@ -56,8 +74,17 @@ pub fn digest(name: &str, challenge: &[u8; 32]) -> Result<Hash> {
 
 /// Whether `sig` by `key` answers `challenge` from the server `name`.
 pub fn verify(key: &PeerKey, name: &str, challenge: &[u8; 32], sig: &[u8; 64]) -> bool {
+    signed(CLIENT, key, name, challenge, sig)
+}
+
+/// Whether `sig` by `key` proves the server `name` to `challenge`.
+pub fn verify_server(key: &PeerKey, name: &str, challenge: &[u8; 32], sig: &[u8; 64]) -> bool {
+    signed(SERVER, key, name, challenge, sig)
+}
+
+fn signed(role: &[u8], key: &PeerKey, name: &str, challenge: &[u8; 32], sig: &[u8; 64]) -> bool {
     let (Ok(d), Ok(k), Ok(s)) = (
-        digest(name, challenge),
+        message(role, name, challenge),
         VerifyingKey::from_slice(key),
         Signature::try_from(&sig[..]),
     ) else {
@@ -99,6 +126,16 @@ mod tests {
         bent[10] ^= 1;
         assert!(!verify(&s.public(), "edge.example", &c, &bent), "signature");
         assert!(!verify(&[0; 32], "edge.example", &c, &sig), "not a key");
+    }
+
+    #[test]
+    fn a_server_proof_and_a_client_answer_never_stand_for_each_other() {
+        let (s, c) = (secret(1), [7; 32]);
+        let (answer, proof) = (s.answer("a", &c).unwrap(), s.prove("a", &c).unwrap());
+        assert!(verify_server(&s.public(), "a", &c, &proof));
+        assert!(!verify_server(&s.public(), "b", &c, &proof), "name");
+        assert!(!verify_server(&s.public(), "a", &c, &answer));
+        assert!(!verify(&s.public(), "a", &c, &proof));
     }
 
     #[test]

@@ -1,0 +1,15 @@
+[package]
+name = "kide-spaces"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+description = "Optional identity-owned Spaces authorization, naming and selective sync above Kide"
+repository = "https://github.com/k0sti/kide"
+
+[dependencies]
+kide = { path = "../kide", default-features = false, features = ["fips"] }
+k256 = { version = "0.14.0", default-features = false, features = ["schnorr", "std"] }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.4.3", features = ["wasm_js"] }

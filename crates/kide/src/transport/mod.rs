@@ -25,8 +25,8 @@ pub use inproc::InProcess;
 pub use live::PING;
 #[cfg(feature = "quic")]
 pub use quic::{Backs, Quic, QuicServer};
-pub use server::{Server, device};
-pub use tcp::{TIMEOUT, Tcp};
+pub use server::{KeysAt, Server, device};
+pub use tcp::{Mutual, TIMEOUT, Tcp};
 
 pub use crate::protocol::Served;
 

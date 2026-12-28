@@ -13,7 +13,7 @@ use std::path::PathBuf;
 pub enum Transport {
     /// TLS with pinned certificates and device-key challenges: the default.
     Quic,
-    /// Experimental, authenticated by FIPS (§4.2).
+    /// Over a FIPS mesh, with device-key challenges both ways (§4.2).
     Fips,
     /// Unauthenticated, for local testing only.
     Plain,
@@ -28,13 +28,22 @@ pub enum Mode {
     Send,
 }
 
-/// A device: its key, and for QUIC/plain its address and port.
+/// A device: its key, and where it is: for QUIC/plain its address and port.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Device {
     pub key: Key,
     pub addr: Option<SocketAddr>,
     /// SHA-256 of the peer TLS certificate, required for QUIC devices.
     pub certificate: Option<crate::hash::Hash>,
+    /// The key of its machine's FIPS node, if not the device's own.
+    pub fips: Option<Key>,
+}
+
+impl Device {
+    /// The key whose FIPS address the device is at.
+    pub fn node(&self) -> Key {
+        self.fips.unwrap_or(self.key)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,6 +97,7 @@ pub const TEMPLATE: &str = "# Kide folder configuration (SPEC.md section 5.8)
 # transport     = quic      # or fips (experimental), plain (local tests only)
 # self          = npub1... [::1]:7840 # this device; address for quic/plain
 # device        = npub1... [::1]:7841 <certificate-sha256> # QUIC peer, repeatable
+# device        = npub1... [npub1...] # fips peer: its key, and its FIPS node's if another
 # port          = 7839      # fips: the port on every device's FIPS address
 # scan_interval = 10        # seconds
 # pull_interval = 10        # seconds
@@ -198,6 +208,12 @@ impl Config {
                 );
             }
         }
+        // One port on a FIPS address belongs to one device.
+        let here = self.this.iter().chain(&self.devices);
+        let nodes: Vec<Key> = here.map(Device::node).collect();
+        if let (Transport::Fips, Some(k)) = (self.transport, twice(&nodes)) {
+            return invalid(format!("config: two devices at the FIPS node {k}"));
+        }
         if self.devices.len() > W - 1 {
             return invalid(format!(
                 "config: {} devices, at most {}",
@@ -217,13 +233,25 @@ impl Config {
     }
 }
 
-/// `npub1…`, optionally followed by an address and port.
+/// A key that `keys` holds more than once.
+fn twice(keys: &[Key]) -> Option<&Key> {
+    let mut each = keys.iter().enumerate();
+    each.find(|(i, k)| keys[..*i].contains(k)).map(|(_, k)| k)
+}
+
+/// `npub1…`, optionally followed by an address and port and a certificate
+/// hash, or by the key of its machine's FIPS node.
 fn device(value: &str) -> std::result::Result<Device, String> {
     let mut parts = value.split_whitespace();
     let key = parts.next().unwrap_or("");
     let key = Key::from_npub(key).map_err(|e| e.to_string())?;
+    let mut fips = None;
     let addr = match parts.next() {
         None => None,
+        Some(k) if k.starts_with("npub1") => {
+            fips = Some(Key::from_npub(k).map_err(|e| e.to_string())?);
+            None
+        }
         Some(a) => Some(a.parse().map_err(|_| format!("bad address {a:?}"))?),
     };
     let certificate = parts
@@ -237,6 +265,7 @@ fn device(value: &str) -> std::result::Result<Device, String> {
             key,
             addr,
             certificate,
+            fips,
         }),
     }
 }
@@ -285,7 +314,8 @@ mod tests {
             Some(Device {
                 key: key(0),
                 addr: None,
-                certificate: None
+                certificate: None,
+                fips: None
             })
         );
         assert_eq!(
@@ -294,6 +324,42 @@ mod tests {
         );
         assert_eq!((c.port, c.scan_interval, c.pull_interval), (9000, 3, 4));
         assert_eq!((c.trash_days, c.keep_days), (0, 7));
+    }
+
+    #[test]
+    fn a_device_may_be_at_another_keys_fips_node() {
+        let parse = |s: &str| Config::parse(s);
+        let c = parse(&format!(
+            "transport = fips\nself = {} {}\ndevice = {} {}\ndevice = {}\n",
+            key(0),
+            key(10),
+            key(1),
+            key(11),
+            key(2)
+        ))
+        .unwrap();
+        assert_eq!(c.this.unwrap().node(), key(10));
+        let nodes: Vec<Key> = c.devices.iter().map(Device::node).collect();
+        assert_eq!(nodes, [key(11), key(2)]);
+        for (why, lines) in [
+            (
+                "one node twice",
+                format!("device = {0} {1}\ndevice = {1}\n", key(1), key(2)),
+            ),
+            (
+                "this machine's node",
+                format!("self = {0} {1}\ndevice = {2} {1}\n", key(0), key(1), key(2)),
+            ),
+            (
+                "more after it",
+                format!("device = {} {} [::1]:1\n", key(1), key(2)),
+            ),
+        ] {
+            let r = parse(&format!("transport = fips\n{lines}"));
+            assert!(r.is_err(), "{why}");
+        }
+        let quic = format!("self = {} {}\n", key(0), key(1));
+        assert!(parse(&quic).is_err(), "only with transport fips");
     }
 
     #[test]

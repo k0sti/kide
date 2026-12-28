@@ -2,7 +2,7 @@
 
 use kide::auth::PeerKey;
 use kide::error::{Result, invalid};
-use kide::folder::config::{Config, Transport};
+use kide::folder::config::{Config, Device, Transport};
 use kide::folder::npub::Key;
 use std::net::{IpAddr, SocketAddr};
 
@@ -18,23 +18,23 @@ pub struct Network {
 }
 
 impl Network {
-    /// In the FIPS transport, every address is a key's FIPS address with the
-    /// configured port; in QUIC/plain, the configured address. `Invalid`
+    /// In the FIPS transport, every address is that of a device's FIPS node
+    /// with the configured port; in QUIC/plain, the configured address. `Invalid`
     /// without `self`.
     pub fn of(c: &Config) -> Result<Network> {
         let Some(this) = c.this else {
             return invalid("the configuration names no self device");
         };
-        let at = |key: &Key, addr: Option<SocketAddr>| match c.transport {
-            Transport::Fips => fips_at(key, c.port),
-            Transport::Quic | Transport::Plain => {
-                addr.map_or_else(|| invalid(format!("{key} has no address")), Ok)
-            }
+        let at = |d: &Device| match c.transport {
+            Transport::Fips => fips_at(&d.node(), c.port),
+            Transport::Quic | Transport::Plain => d
+                .addr
+                .map_or_else(|| invalid(format!("{} has no address", d.key)), Ok),
         };
-        let peers = c.devices.iter().map(|d| Ok((d.key, at(&d.key, d.addr)?)));
+        let peers = c.devices.iter().map(|d| Ok((d.key, at(d)?)));
         let peers = peers.collect::<Result<Vec<_>>>()?;
         Ok(Network {
-            listen: at(&this.key, this.addr)?,
+            listen: at(&this)?,
             devices: peers.iter().map(|p| (p.0.0, p.1.ip())).collect(),
             peers,
         })
@@ -65,7 +65,8 @@ mod tests {
     #[test]
     fn fips_addresses_come_from_the_keys() {
         let text = format!(
-            "transport = fips\nself = {}\ndevice = {}\nport = 9000\n",
+            "transport = fips\nself = {} {}\ndevice = {}\nport = 9000\n",
+            key(5),
             key(0),
             key(1)
         );

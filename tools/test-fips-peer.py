@@ -43,10 +43,11 @@ class Peer(unittest.TestCase):
         # A published format test key; the synthetic root daemon owns this
         # role in the real Mac run, rather than sharing a root private key.
         external='npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg'
-        peer=(self.root/'npub').read_text().strip()
+        own=(self.root/'npub').read_text().strip()
+        peer='npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6'
         self.call('configure','--self',external,'--external-fips','--grant',peer)
         config=(self.root/'.kide/config').read_text()
-        self.assertIn('self = '+external,config)
+        self.assertIn(f'self = {own} {external}\n',config)
         self.assertIn('device = '+peer,config)
         self.assertFalse((self.root/'fips.yaml').exists())
         self.call('write','note.txt','--text','first')

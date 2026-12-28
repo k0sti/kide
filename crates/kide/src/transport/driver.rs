@@ -26,7 +26,6 @@ impl<S: Read + Write> Blocking<S> {
     }
 
     /// A session of `client` over `stream`.
-    #[cfg_attr(not(feature = "quic"), allow(dead_code))]
     pub(super) fn with(stream: S, client: Client) -> Blocking<S> {
         Blocking {
             stream,

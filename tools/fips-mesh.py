@@ -61,15 +61,22 @@ class Peer:
         self.cmd("ip", "link", "set", "lo", "up")
         self.cmd("ip", "addr", "add", f"10.77.0.{number}/24", "dev", "eth0")
         self.cmd("ip", "link", "set", "eth0", "up")
-        out = self.kide("init").stdout
-        self.key = next(line[4:] for line in out.splitlines() if line.startswith("key "))
-        self.ip = address(self.key)
+        self.key = self.init(self.dir)
+        # The machine's FIPS node has a key of its own, as any host's does.
+        node = self.dir / "node"
+        self.node = self.init(node)
+        self.ip = address(self.node)
         # FIPS accepts a hex secret in its persistent key file. Never print it.
-        secret = (self.dir / ".kide/device.key").read_bytes().hex()
+        secret = (node / ".kide/device.key").read_bytes().hex()
         keyfile = self.dir / "fips.key"
         keyfile.touch(mode=0o600)
         keyfile.write_text(secret + "\n")
         self.fips = self.server = None
+
+    def init(self, folder):
+        folder.mkdir(exist_ok=True)
+        out = self.cmd(self.lab.kide, "-C", folder, "init").stdout
+        return next(line[4:] for line in out.splitlines() if line.startswith("key "))
 
     def cmd(self, *args, **kwargs):
         return run(*self.prefix, *map(str, args), **kwargs)
@@ -88,16 +95,16 @@ class Peer:
     def configure(self, peers, admitted):
         # The state/config paths are outside the synced folder.
         (self.dir / ".kide/config").write_text(
-            f"folder = {self.dir / 'files'}\ntransport = fips\nself = {self.key}\n"
+            f"folder = {self.dir / 'files'}\ntransport = fips\nself = {self.key} {self.node}\n"
             "scan_interval = 1\npull_interval = 1\n" +
-            "".join(f"device = {p.key}\n" for p in admitted))
+            "".join(f"device = {p.key} {p.node}\n" for p in admitted))
         (self.dir / "files").mkdir()
         (self.dir / "fips.yaml").write_text(
             "node:\n  identity:\n    persistent: true\n"
             "  control:\n    enabled: false\n  native_api:\n    enabled: false\n"
             "tun:\n  enabled: true\n  name: fips0\ndns:\n  enabled: false\n"
             "transports:\n  udp:\n    bind_addr: '0.0.0.0:2121'\npeers:\n" +
-            "".join(f"  - npub: {p.key}\n    addresses:\n"
+            "".join(f"  - npub: {p.node}\n    addresses:\n"
                     f"      - transport: udp\n        addr: '10.77.0.{p.number}:2121'\n"
                     "    connect_policy: auto_connect\n" for p in peers))
 
@@ -177,6 +184,29 @@ def main():
         assert denied.returncode != 0 and not list((c.dir / "files").iterdir()), denied
         assert f"refused a connection from [{c.ip}]" in (a.dir / "serve.log").read_text()
         print("PASS unconfigured FIPS peer cannot pull folder", flush=True)
+        # Another program on B's machine: B's FIPS address, but its own key.
+        other = b.dir / "other"
+        key = b.init(other)
+        (other / ".kide/config").write_text(
+            f"transport = fips\nself = {key} {b.node}\ndevice = {a.key} {a.node}\n")
+        denied = b.cmd(lab.kide, "-C", other, "pull", check=False)
+        assert denied.returncode != 0 and not (other / "prose.txt").exists(), denied
+        assert "a key this server does not admit" in (a.dir / "serve.log").read_text()
+        print("PASS another program at an admitted address is not served", flush=True)
+        (other / "false.txt").write_bytes(b"not from B\n")
+        b.cmd(lab.kide, "-C", other, "scan")
+        impostor = b.start("impostor", [lab.kide, "-C", other, "serve"])
+        time.sleep(0.1)
+        assert impostor.poll() is None, "impostor exited; see impostor.log"
+        before = a.head()
+        stop(a.server)  # a.kide needs the folder lock
+        denied = a.kide("pull", b.key, check=False)
+        stop(impostor)
+        assert denied.returncode != 0 and "did not prove the key" in denied.stderr, denied
+        assert a.head() == before and not (a.dir / "files/false.txt").exists()
+        print("PASS another program listening at a device's address is not believed", flush=True)
+        a.server = a.start("serve", [lab.kide, "-C", a.dir, "serve"])
+        time.sleep(0.1)
         # A forged admitted source arriving outside the FIPS interface must
         # hit the host rule before Kide can mistake it for B.
         for p in (a, c):

@@ -21,8 +21,8 @@ test:
 
 _check:
     cargo fmt --all --check
-    cargo clippy -p kide -p kide-cli --all-targets -- -D warnings
-    cargo test -p kide -p kide-cli
+    cargo clippy -p kide -p kide-cli -p kide-spaces --all-targets -- -D warnings
+    cargo test -p kide -p kide-cli -p kide-spaces
 
 _test:
-    cargo test -p kide -p kide-cli
+    cargo test -p kide -p kide-cli -p kide-spaces

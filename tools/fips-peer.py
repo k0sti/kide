@@ -195,9 +195,12 @@ def execute(args,root,kide):
         print(json.dumps({**receipt, 'address':address(npub)}))
     elif args.operation == 'configure':
         identity = args.identity or (root/'npub').read_text().strip()
+        own = (root/'npub').read_text().strip()
         own_address = address(identity)
-        for grant in args.grant:
-            address(grant)
+        # DEVICE, or DEVICE:NODE where the device's FIPS node has its own key.
+        grants = [grant.split(':') for grant in args.grant]
+        for key in (key for grant in grants for key in grant):
+            address(key)
         peers = []
         for peer in args.peer:
             key, endpoint = peer.split('@')
@@ -211,9 +214,9 @@ def execute(args,root,kide):
             raise ValueError('synthetic files directory must not be a symlink')
         (root/'files').mkdir(exist_ok=True)
         (root/'.kide/config').write_text(
-            f'folder = {root / "files"}\ntransport = fips\nself = {identity}\n'
+            f'folder = {root / "files"}\ntransport = fips\nself = {own}{"" if identity == own else " " + identity}\n'
             'scan_interval = 1\npull_interval = 1\n' +
-            ''.join(f'device = {key}\n' for key in args.grant))
+            ''.join(f'device = {" ".join(grant)}\n' for grant in grants))
         if not args.external_fips:
             (root/'fips.yaml').write_text(
                 'node:\n  identity:\n    persistent: true\n'

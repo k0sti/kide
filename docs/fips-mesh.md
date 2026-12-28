@@ -2,7 +2,10 @@
 
 The pinned IPv6/TCP adapter passed the Linux–macOS acceptance run on
 2026-12-15, including offline conflicts, unavailable objects, restart, route
-disruption and refused peers. No Kota service participates in the data path.
+disruption and refused peers. That run used FIPS v0.5.3. The current pin, v0.6.0,
+has passed the isolated Linux test only, as has the device-key challenge Kide now
+requires at both ends; repeat the two-machine run before relying on either between
+hosts. No Kota service participates in the data path.
 This validates the tested hosts and firewall boundary, not arbitrary host policy
 or the native datagram API.
 
@@ -13,16 +16,17 @@ or the native datagram API.
 | Kide CLI under test | `7adbe8988d56408a8c526d0681fb163e59303540` (format/protocol 8); macOS built parent `fa695c1a734dd6ceff7d01cd92c7e7b01fe05deb`, identical production code |
 | Linux UDP bridge | `e1c7a1a2092770c04d80557cf3ea11fcaa59ed84` (adds firewall-denial recovery; no Rust change) |
 | Darwin host configuration | nix-config `a3fcfad37e286e3ab1090def0e6c8ebbc39bae78` |
-| FIPS | [v0.5.3, `f4a5b4a8e61e340e6be7551608109a5c399f8353`](https://github.com/jmcorgan/fips/tree/f4a5b4a8e61e340e6be7551608109a5c399f8353) |
+| FIPS, current pin | [v0.6.0, `adff28a104951e4aa68809ae07cf960a15831183`](https://github.com/jmcorgan/fips/tree/adff28a104951e4aa68809ae07cf960a15831183): isolated Linux test, 2026-12-28 |
+| FIPS, two-machine run | [v0.5.3, `f4a5b4a8e61e340e6be7551608109a5c399f8353`](https://github.com/jmcorgan/fips/tree/f4a5b4a8e61e340e6be7551608109a5c399f8353) |
 | FIPS build | Its checked-in `Cargo.lock`, `flake.lock`, Rust 1.94.1 toolchain |
 | Local host | Linux x86_64, unprivileged user/network namespaces, `/dev/net/tun` |
 
 FIPS is an external daemon, not a Kide Cargo dependency. Build Kide with the
 default CLI features (including `fips`). Keep the existing IPv6/TCP adapter:
-`fd || SHA256(x-only public key)[0..15]`, TCP port 7839. Static mesh peers use
+`fd || SHA256(x-only public key)[0..15]` of the machine's FIPS node key, TCP port 7839. Static mesh peers use
 npubs and UDP underlay endpoints. DNS, Nostr rendezvous and native datagrams
-are disabled in the fixture. The pin's `src/identity/address.rs` and
-`src/identity/node_addr.rs` implement the same address derivation as Kide.
+are disabled in the fixture. The pin's `address.rs`, `node_addr.rs` and
+`key.rs` in `crates/fips-core/src/identity/` implement the same address derivation as Kide.
 
 The Linux host's pre-existing FIPS binary reports 0.4.0-dev; it is not the binary used
 for this test, and its service/configuration is not changed by the fixture.
@@ -36,7 +40,7 @@ not use sudo or modify host interfaces, routing, firewall rules or services.
 
 ```sh
 df -h . /nix/store
-git clone --branch v0.5.3 --depth 1 https://github.com/jmcorgan/fips.git /tmp/kide-fips-source
+git clone --branch v0.6.0 --depth 1 https://github.com/jmcorgan/fips.git /tmp/kide-fips-source
 git -C /tmp/kide-fips-source rev-parse HEAD
 nix develop /tmp/kide-fips-source --command cargo build --manifest-path /tmp/kide-fips-source/Cargo.toml --locked --bin fips --bin fipsctl
 nix develop --command cargo build -p kide-cli
@@ -61,14 +65,15 @@ flowchart LR
 
 Each peer has its own network namespace, TUN interface and synthetic folder.
 A private veth bridge carries only the UDP underlay. Kide's `init` generates
-disposable keys; each peer's FIPS daemon uses that same private key, and the
-configured npub determines its Kide listen/peer addresses. The configuration
+disposable keys: one for the device and another for its FIPS daemon, whose npub
+determines the Kide listen/peer addresses. Kide never uses the daemon's key. The configuration
 and logs live outside the synced `files/` directory.
 
 | Exercise | Assertion |
 | --- | --- |
 | Bidirectional edits | A's files reach B; B's new file reaches A; roots agree |
 | Refused peer | A logs refusal of C's actual FIPS source; C receives no folder files |
+| Other program, same machine | A program with its own key on B's node: A does not serve it, and does not believe it when it listens at B's address |
 | Host boundary | A drops a packet forged as B arriving on the underlay; nft counter increases |
 | Corrupt object | A synthetic pack payload is damaged; pull fails; B's HEAD/files stay intact |
 | Missing object | A synthetic pack removal hides a referenced payload; pull fails without deletion |
@@ -83,7 +88,11 @@ They restore the saved store before continuing; this is fault injection, not a
 repair procedure for real folders. Scan inputs advance mtimes and stay outside
 the racy timestamp window.
 
-Linux run on 2026-12-14 passed every fixture assertion using the pinned debug
+Linux run on 2026-12-28 passed every fixture assertion with a debug build of FIPS
+v0.6.0 and separate device and node keys: equal roots returned within 1.25 seconds
+after the 35-second outage, and the final root was the one below.
+
+Linux run on 2026-12-14 passed every fixture assertion using the v0.5.3 debug
 daemon and changed CLI. After a 35-second carrier outage, equal roots returned
 within 1.75 seconds of restoration. Final root on both peers:
 `27abd75d37be1da1ba31ac050dcdf16bbf79dbcdbf715c83395b0ce9002db614`.
@@ -94,10 +103,11 @@ to the host network, so this run cannot depend on a Kota server.
 ## Identity and resource boundary
 
 At this pin, FIPS endpoint sessions authenticate the key. Its receive handler
-(`src/node/handlers/session.rs`, IPv6-shim dispatch) reconstructs the IPv6 source
+(`crates/fips/src/node/handlers/session.rs`, IPv6-shim dispatch) reconstructs the IPv6 source
 from the authenticated session, rather than trusting a source carried in the
-payload. Kide admits only configured device-derived source addresses, then
-applies the folder's read-rights policy. Mesh membership alone grants no folder
+payload. The address proves the machine only: any program there can use it. So Kide
+refuses other source addresses, has each end prove its device key (SPEC §4.2), and
+then applies the folder's read-rights policy. Mesh membership alone grants no folder
 access. The CLI's configured `device` list grants access to that CLI folder;
 applications embedding Kide must supply their own folder/path grants.
 
@@ -209,10 +219,11 @@ absolute paths. `ROOT` must be a new directory; `HELPER` is this checkout's scri
 peer() { python3 "$HELPER" --root "$ROOT" --kide "$KIDE" "$@"; }
 cli() { "$KIDE" -C "$ROOT" "$@"; }
 peer init --revision 7adbe8988d56408a8c526d0681fb163e59303540
-# Linux A/C: MAC_NPUB is the root-owned daemon's public identity.
-peer configure --peer "$MAC_NPUB@127.0.0.1:22121" --grant "$MAC_NPUB"
+# MAC_NODE is the root-owned daemon's npub, MAC_NPUB and A_NPUB the ones `init`
+# printed. A's own FIPS daemon uses its device key.
+peer configure --peer "$MAC_NODE@127.0.0.1:22121" --grant "$MAC_NPUB:$MAC_NODE"
 # macOS: grant only A; do not grant the mesh-reachable C.
-peer configure --external-fips --self "$MAC_NPUB" --grant "$A_NPUB"
+peer configure --external-fips --self "$MAC_NODE" --grant "$A_NPUB"
 ```
 
 Use the revision actually built in `init` (the measured macOS binary used the
@@ -277,7 +288,8 @@ hosts: `init`, `configure`, `write`, `scan`, `start`, `stop`, `status`, and
 `init --revision FULL_KIDE_SHA` refuses an existing directory and records the
 code revision, binary hash and public npub. Private keys and daemon logs stay
 outside `files/`. `configure` accepts repeated `--peer NPUB@IP:PORT` mesh
-endpoints and independent `--grant NPUB` folder grants. Configuring a reachable
+endpoints and independent `--grant NPUB[:NODE_NPUB]` folder grants, with the node's
+key where it is not the device's. Configuring a reachable
 mesh peer does not grant it folder access. Writes reject escaping paths and
 advance mtimes beyond their previous values; `status` prints roots and file
 hashes, never secret keys or file contents. `start` stays in the foreground as
@@ -349,7 +361,7 @@ restarting the bridge.
 
 Keep IPv6/TCP. The real two-machine run exercises Kide's existing ordered
 stream protocol over the actual FIPS daemon and recovers without an adapter
-change. FIPS v0.5.3's [native API design](https://github.com/jmcorgan/fips/blob/f4a5b4a8e61e340e6be7551608109a5c399f8353/docs/design/fips-native-api.md)
+change. FIPS v0.6.0's [native API design](https://github.com/jmcorgan/fips/blob/adff28a104951e4aa68809ae07cf960a15831183/docs/design/fips-native-api.md)
 offers key/port-addressed datagrams, not reliable ordered streams. Moving to it
 would require an explicit session design for sequencing, retransmission, duplicate
 suppression, flow control, message size limits, timeout/cancellation and bounded

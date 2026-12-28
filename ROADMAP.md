@@ -31,7 +31,7 @@ Every commit carries its contributor's DCO `Signed-off-by`, as CONTRIBUTING requ
 
 ## 2. FIPS mesh sync
 
-An experimental IPv6/TCP integration already exists: `transport/fips.rs` derives a FIPS address from a public key; the CLI connects over TCP and admits configured source addresses. Its host-interface/firewall assumption is documented. Unit tests are not a two-machine mesh acceptance result.
+An experimental IPv6/TCP integration already exists: `transport/fips.rs` derives a FIPS address from a public key; the CLI connects over TCP, admits configured source addresses, and has both ends prove their device keys, since one FIPS node serves every program on its machine. Its host-interface/firewall assumption is documented. Unit tests are not a two-machine mesh acceptance result.
 
 First pin and verify the FIPS version and supported interface. [FIPS upstream](https://github.com/jmcorgan/fips) now documents both IPv6/TUN and native key-addressed datagrams. The existing adapter is the cheapest first validation path. Evaluate a native adapter after that evidence; datagrams require an explicit reliable, ordered, bounded session design, not just replacing a TCP address.
 

@@ -42,7 +42,7 @@ pub enum Next {
 
 /// The state machine of either end.
 enum End {
-    Client(Client),
+    Client(Box<Client>),
     Server(Box<Responder>),
 }
 
@@ -149,7 +149,7 @@ impl Session {
     /// makes the session live.
     pub fn client(mut client: Client, close: Close, wake: Option<Wake>) -> Result<Arc<Session>> {
         client.ping()?;
-        let s = Session::new(End::Client(client), close, wake, None);
+        let s = Session::new(End::Client(Box::new(client)), close, wake, None);
         s.queue(&mut s.lock())?;
         Ok(s)
     }

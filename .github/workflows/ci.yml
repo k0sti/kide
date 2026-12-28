@@ -25,8 +25,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
-      - run: cargo +stable test --locked -p kide -p kide-cli
-      - run: cargo +stable clippy --locked -p kide -p kide-cli --all-targets --all-features -- -D warnings
+      - run: cargo +stable test --locked -p kide -p kide-cli -p kide-spaces
+      - run: cargo +stable clippy --locked -p kide -p kide-cli -p kide-spaces --all-targets --all-features -- -D warnings
       - run: cargo +stable fmt --all --check
 
   platforms:

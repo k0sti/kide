@@ -23,8 +23,8 @@ enum Reply {
     Children(Hash),
     Push(Box<Push>),
     End,
-    /// A live message, sent as it is.
-    Live(Msg),
+    /// A message sent as it is: a live one, or the server's Auth.
+    Msg(Msg),
 }
 
 #[derive(PartialEq)]
@@ -110,7 +110,7 @@ impl Responder {
     pub fn live_open(&mut self, name: &str, version: &[u8]) -> Result<()> {
         self.live_ready()?;
         let m = self.streams.open(name, version)?;
-        self.replies.push_back(Reply::Live(m));
+        self.replies.push_back(Reply::Msg(m));
         Ok(())
     }
 
@@ -118,7 +118,7 @@ impl Responder {
     pub fn live_update(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
         self.live_ready()?;
         let m = self.streams.update(name, bytes)?;
-        self.replies.push_back(Reply::Live(m));
+        self.replies.push_back(Reply::Msg(m));
         Ok(())
     }
 
@@ -126,14 +126,14 @@ impl Responder {
     pub fn live_close(&mut self, name: &str) -> Result<()> {
         self.live_ready()?;
         let m = self.streams.close(name)?;
-        self.replies.push_back(Reply::Live(m));
+        self.replies.push_back(Reply::Msg(m));
         Ok(())
     }
 
     /// Sends Ping, which keeps an idle live session open.
     pub fn ping(&mut self) -> Result<()> {
         self.live_ready()?;
-        self.replies.push_back(Reply::Live(Msg::Ping));
+        self.replies.push_back(Reply::Msg(Msg::Ping));
         Ok(())
     }
 
@@ -188,7 +188,7 @@ impl Responder {
                 }
             }
             Reply::End => Msg::End,
-            Reply::Live(m) => m,
+            Reply::Msg(m) => m,
         };
         encode(&msg).map(Some)
     }
@@ -260,8 +260,12 @@ impl Responder {
             settle(&mut self.kind, Kind::Pull)?;
         }
         match (&self.phase, m) {
-            (Phase::Greeting, Msg::Hello { .. }) => {
+            (Phase::Greeting, Msg::Hello(theirs)) => {
                 self.replies.push_back(Reply::Hello);
+                if theirs.challenge != [0; 32] {
+                    let auth = self.prove(&theirs.challenge)?;
+                    self.replies.push_back(Reply::Msg(auth));
+                }
                 self.phase = match self.challenge == [0; 32] {
                     true => Phase::Ready,
                     false => Phase::Proving,
@@ -306,12 +310,25 @@ impl Responder {
             && !self.may_open(name)
         {
             let refusal = Msg::LiveClose(name.clone());
-            self.replies.push_back(Reply::Live(refusal));
+            self.replies.push_back(Reply::Msg(refusal));
             return Ok(None);
         }
         let (event, reply) = self.streams.received(m)?;
-        self.replies.extend(reply.map(Reply::Live));
+        self.replies.extend(reply.map(Reply::Msg));
         Ok(event)
+    }
+
+    /// The server's answer to a client's challenge.
+    fn prove(&self, challenge: &[u8; 32]) -> Result<Msg> {
+        let Some((secret, name)) = &self.served.proof else {
+            return Err(Error::Invalid(
+                "the client asks for this server's key; none is set".into(),
+            ));
+        };
+        Ok(Msg::Auth {
+            key: secret.public(),
+            sig: secret.prove(name, challenge)?,
+        })
     }
 
     fn admit(&mut self, key: &PeerKey, sig: &[u8; 64]) -> Result<()> {
@@ -394,6 +411,50 @@ mod tests {
             ..sample_served(&[b"x".to_vec()], Hash([3; 32]), VERSION)
         };
         Responder::new(served, [8; 32])
+    }
+
+    #[test]
+    fn a_server_proves_its_key_before_the_client_shows_its_own() {
+        let [server, client, other] =
+            [4, 5, 6].map(|i| Arc::new(Secret::from_bytes(&[i; 32]).unwrap()));
+        let start = |proof: Option<(Arc<Secret>, String)>| {
+            let mut r = challenging(client.public());
+            r.served.proof = proof;
+            let mut c = Client::with_key(client.clone(), "edge.example")
+                .expecting(server.public(), [2; 32]);
+            c.hello(&Hash::ZERO).unwrap();
+            (r, c)
+        };
+        let named = |s: &Arc<Secret>, name: &str| Some((s.clone(), name.to_string()));
+
+        let (mut r, mut c) = start(named(&server, "edge.example"));
+        r.receive(&c.transmit()).unwrap();
+        let sent = drain(&mut r);
+        assert_eq!(sent.len(), 2, "Hello, then Auth");
+        assert!(c.receive(&sent[0]).unwrap().is_empty(), "not yet proven");
+        assert!(c.transmit().is_empty(), "and the client shows nothing");
+        assert!(c.request(&[Hash::ZERO], false).is_err());
+        let e = c.receive(&sent[1]).unwrap();
+        assert!(
+            matches!(&e[..], [Event::Hello(h)] if *h == Hash([3; 32])),
+            "{e:?}"
+        );
+        r.receive(&c.transmit()).unwrap();
+        assert_eq!(r.peer(), Some(&client.public()));
+
+        for (why, proof) in [
+            ("another key", named(&other, "edge.example")),
+            ("another name", named(&server, "a.example")),
+        ] {
+            let (mut r, mut c) = start(proof);
+            r.receive(&c.transmit()).unwrap();
+            let e = c.receive(&drain(&mut r).concat());
+            assert!(matches!(e, Err(Error::Invalid(_))), "{why}: {e:?}");
+            assert_eq!(c.transmit(), frames(&[Msg::Bye]), "{why}: no answer sent");
+        }
+        let (mut r, mut c) = start(None);
+        let e = r.receive(&c.transmit());
+        assert!(matches!(e, Err(Error::Invalid(_))), "no key: {e:?}");
     }
 
     #[test]

@@ -14,7 +14,7 @@ pub use client::{Client, Event};
 pub use frame::Greeting;
 pub use responder::Responder;
 
-use crate::auth::PeerKey;
+use crate::auth::{PeerKey, Secret};
 use crate::error::{Error, Result};
 use crate::format::FORMAT;
 use crate::hash::Hash;
@@ -90,6 +90,10 @@ pub struct Served {
     /// Set where the transport does not identify peers: each session is then
     /// challenged for a key (§4.2).
     pub admission: Option<Arc<Admission>>,
+    /// The key by which this server answers a client's challenge, and its
+    /// name as signed; set where the transport does not authenticate the
+    /// server. Unset, a client that asks for it is refused.
+    pub proof: Option<(Arc<Secret>, String)>,
     /// The profile of the root, whose links a Fetch and read rights follow;
     /// without it, a Fetch pushes nothing and read rights grant only the root.
     pub profile: Option<Arc<dyn Profile>>,
@@ -130,6 +134,7 @@ impl Served {
             protocols: (LOWEST, PROTOCOL),
             format: FORMAT,
             admission: None,
+            proof: None,
             profile: None,
             reads: None,
             scope: None,

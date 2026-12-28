@@ -1,4 +1,5 @@
-//! The program's persistent device key and per-peer pinned QUIC clients.
+//! The program's persistent device key, and the client and server that use
+//! it: QUIC with a pinned certificate per peer, or a FIPS mesh.
 use crate::network::Network;
 use kide::auth::Secret;
 use kide::error::{Result, invalid};
@@ -8,10 +9,10 @@ use kide::folder::npub::Key;
 use kide::hash::{Hash, h};
 use kide::iface::{Live, LiveEvents, Session, Transport};
 use kide::protocol::Admission;
-use kide::transport::{Quic, QuicServer, Served, Server, Tcp};
+use kide::transport::{Mutual, Quic, QuicServer, Served, Server, Tcp};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -76,14 +77,15 @@ pub fn address(choice: Choice, addr: SocketAddr) -> String {
     }
 }
 
-struct Peers(Vec<(String, Quic)>);
+/// Each peer's address and the client that expects that peer there.
+struct Peers(Vec<(String, Box<dyn Transport>)>);
 impl Peers {
-    fn get(&self, peer: &str) -> Result<&Quic> {
+    fn get(&self, peer: &str) -> Result<&dyn Transport> {
         self.0
             .iter()
             .find(|(p, _)| p == peer)
-            .map(|(_, q)| q)
-            .ok_or_else(|| kide::error::Error::Invalid(format!("unconfigured QUIC peer: {peer}")))
+            .map(|(_, t)| &**t)
+            .ok_or_else(|| kide::error::Error::Invalid(format!("unconfigured peer: {peer}")))
     }
 }
 impl Transport for Peers {
@@ -96,16 +98,30 @@ impl Transport for Peers {
 }
 
 pub fn client(folder: &Folder) -> Result<Arc<dyn Transport>> {
-    if folder.config.transport != Choice::Quic {
-        return Ok(Arc::new(Tcp::default()));
+    let mut peers: Vec<(String, Box<dyn Transport>)> = Vec::new();
+    match folder.config.transport {
+        Choice::Plain => return Ok(Arc::new(Tcp::default())),
+        Choice::Fips => {
+            let key = secret(folder)?;
+            for (peer, addr) in Network::of(&folder.config)?.peers {
+                let client = Mutual {
+                    tcp: Tcp::default(),
+                    key: key.clone(),
+                    server: peer.0,
+                };
+                peers.push((address(Choice::Fips, addr), Box::new(client)));
+            }
+            return Ok(Arc::new(Peers(peers)));
+        }
+        Choice::Quic => {}
     }
     let key = secret(folder)?;
-    let mut peers = Vec::new();
     for d in &folder.config.devices {
         let (Some(addr), Some(pin)) = (d.addr, d.certificate) else {
             return invalid("QUIC device needs address and certificate hash");
         };
-        peers.push((address(Choice::Quic, addr), Quic::pinned(pin, key.clone())?));
+        let client = Quic::pinned(pin, key.clone())?;
+        peers.push((address(Choice::Quic, addr), Box::new(client)));
     }
     Ok(Arc::new(Peers(peers)))
 }
@@ -116,14 +132,19 @@ pub enum Serving {
 }
 impl Serving {
     pub fn start(folder: &Folder, net: &Network, mut served: Served) -> Result<Self> {
-        if folder.config.transport != Choice::Quic {
-            return Ok(Self::Tcp(Server::start(
-                net.listen,
-                net.devices.clone(),
-                served,
-            )?));
+        let devices = net.devices.clone();
+        if folder.config.transport == Choice::Plain {
+            return Ok(Self::Tcp(Server::start(net.listen, devices, served)?));
         }
-        secret(folder)?;
+        let key = secret(folder)?;
+        if folder.config.transport == Choice::Fips {
+            let at = move |from: IpAddr| {
+                let here = devices.iter().filter(|d| d.1 == from);
+                here.map(|d| d.0).collect()
+            };
+            let server = Server::mutual(net.listen, Box::new(at), key, served)?;
+            return Ok(Self::Tcp(server));
+        }
         let devices: Vec<_> = folder.config.devices.iter().map(|d| d.key.0).collect();
         served.admission = Some(Arc::new(Admission {
             names: vec![net.listen.ip().to_string()],

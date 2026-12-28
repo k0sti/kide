@@ -1,16 +1,17 @@
 //! The TCP server (§4.2): accepts a connection only from a configured
-//! device's address, or, behind a gateway, from anyone and identifies each
-//! by the challenge; serves each on its own thread until Bye.
+//! device's address (and may ask it to prove a key of that address), or,
+//! behind a gateway, from anyone and identifies each by the challenge; serves
+//! each on its own thread until Bye.
 
 use super::Served;
 use super::driver::serve;
 use super::live::PING;
 use super::net_err;
 use super::tcp::{TIMEOUT, closer, prepare};
-use crate::auth::PeerKey;
+use crate::auth::{PeerKey, Secret};
 use crate::error::{Error, Result};
 use crate::log;
-use crate::protocol::Responder;
+use crate::protocol::{Admission, Responder};
 use std::collections::HashMap;
 use std::io::{BufWriter, ErrorKind};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -20,9 +21,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 /// The device a connection from `source` comes from, if any: only those are
-/// served (§4.2), and the device's key is the peer read rights see. In the
-/// FIPS transport the addresses are FIPS addresses, which FIPS rebuilds from
-/// the authenticated session.
+/// served (§4.2), and the device's key is the peer read rights see.
 pub fn device(source: IpAddr, devices: &[(PeerKey, IpAddr)]) -> Option<PeerKey> {
     let source = source.to_canonical();
     let found = devices.iter().find(|d| d.1.to_canonical() == source);
@@ -34,10 +33,15 @@ const POLL: Duration = Duration::from_millis(20);
 
 type Conns = Arc<Mutex<HashMap<u64, TcpStream>>>;
 
+/// The keys that may connect from an address now; none refuses it.
+pub type KeysAt = dyn Fn(IpAddr) -> Vec<PeerKey> + Send + Sync;
+
 /// Whom a TCP server serves.
 enum Trust {
     /// Connections from these addresses, each the device of its key.
     Devices(Vec<(PeerKey, IpAddr)>),
+    /// Connections that prove a key allowed at their address.
+    Keys(Box<KeysAt>),
     /// Every connection, identified by the challenge alone.
     Challenge,
 }
@@ -58,7 +62,21 @@ impl Server {
         devices: Vec<(PeerKey, IpAddr)>,
         served: Served,
     ) -> Result<Server> {
-        Server::listen(listen, Trust::Devices(devices), served)
+        Server::listen(listen, Trust::Devices(devices), served, None)
+    }
+
+    /// Listens on `listen` for `Mutual` clients, where an address tells the
+    /// machine but not the program behind it (FIPS, §4.2): each connection
+    /// must prove one of the keys `at` allows at its source address, asked
+    /// anew each time, and the server proves `key`. Sets `served`'s
+    /// admission and proof.
+    pub fn mutual(
+        listen: SocketAddr,
+        at: Box<KeysAt>,
+        key: Arc<Secret>,
+        served: Served,
+    ) -> Result<Server> {
+        Server::listen(listen, Trust::Keys(at), served, Some(key))
     }
 
     /// Listens on `listen` and serves every connection, each identified by
@@ -73,13 +91,21 @@ impl Server {
                 "a server that trusts the challenge alone needs an admission rule".into(),
             ));
         }
-        Server::listen(listen, Trust::Challenge, served)
+        Server::listen(listen, Trust::Challenge, served, None)
     }
 
-    fn listen(listen: SocketAddr, trust: Trust, served: Served) -> Result<Server> {
+    fn listen(
+        listen: SocketAddr,
+        trust: Trust,
+        mut served: Served,
+        key: Option<Arc<Secret>>,
+    ) -> Result<Server> {
         let listener = TcpListener::bind(listen)?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
+        if let Some(key) = key {
+            served.proof = Some((key, addr.to_string()));
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let conns = Conns::default();
         let (s, c) = (stop.clone(), conns.clone());
@@ -148,15 +174,15 @@ fn accept_loop(
                 continue;
             }
         };
-        let peer = match trust {
-            Trust::Devices(devices) => match device(from.ip(), devices) {
-                Some(peer) => Some(peer),
-                None => {
-                    log!("refused a connection from {from}");
-                    continue;
-                }
-            },
-            Trust::Challenge => None,
+        let mut served = served.clone();
+        let known = match trust {
+            Trust::Devices(devices) => device(from.ip(), devices).map(Some),
+            Trust::Keys(at) => prover(at(from.ip().to_canonical()), &mut served),
+            Trust::Challenge => Some(None),
+        };
+        let Some(peer) = known else {
+            log!("refused a connection from {from}");
+            continue;
         };
         if lock(conns).len() >= super::MAX_SESSIONS {
             log!(
@@ -170,7 +196,7 @@ fn accept_loop(
         };
         n += 1;
         lock(conns).insert(n, clone);
-        let (served, conns) = (served.clone(), conns.clone());
+        let conns = conns.clone();
         thread::spawn(move || {
             if let Err(e) = handle(stream, &served, peer) {
                 log!("session with {from}: {e}");
@@ -178,6 +204,19 @@ fn accept_loop(
             lock(&conns).remove(&n);
         });
     }
+}
+
+/// Has a connection prove one of `keys`; `None`, a refusal, without any. The
+/// address does not tell which, so the peer is not known yet.
+fn prover(keys: Vec<PeerKey>, served: &mut Served) -> Option<Option<PeerKey>> {
+    if keys.is_empty() {
+        return None;
+    }
+    served.admission = Some(Arc::new(Admission {
+        names: served.proof.iter().map(|p| p.1.clone()).collect(),
+        admits: Box::new(move |k| keys.contains(k)),
+    }));
+    Some(None)
 }
 
 /// Serves one connection from `peer` (if the address tells): Hello, then
@@ -204,7 +243,7 @@ mod tests {
     use crate::iface::Transport;
     use crate::protocol::PROTOCOL as VERSION;
     use crate::protocol::sample_served;
-    use crate::transport::Tcp;
+    use crate::transport::{Mutual, Tcp};
 
     fn loopback() -> SocketAddr {
         "127.0.0.1:0".parse().unwrap()
@@ -234,6 +273,81 @@ mod tests {
     #[test]
     fn live_conformance_plain_on_loopback() {
         live(&plain);
+    }
+
+    fn secret(i: u8) -> Arc<Secret> {
+        Arc::new(Secret::from_bytes(&[i; 32]).unwrap())
+    }
+
+    /// Key 1's server, which allows key 2 on 127.0.0.1 and key 3 elsewhere.
+    fn proving(served: Served) -> Server {
+        let at = |a: IpAddr| match a == "127.0.0.1".parse::<IpAddr>().unwrap() {
+            true => vec![secret(2).public()],
+            false => vec![secret(3).public()],
+        };
+        Server::mutual(loopback(), Box::new(at), secret(1), served).unwrap()
+    }
+
+    fn client(key: u8, server: u8) -> Mutual {
+        Mutual {
+            tcp: Tcp::default(),
+            key: secret(key),
+            server: secret(server).public(),
+        }
+    }
+
+    fn mutual(objects: &[Vec<u8>], root: Hash, protocol: u8) -> TransportFixture {
+        let server = proving(sample_served(objects, root, protocol));
+        let peer = server.addr().to_string();
+        let server = Mutex::new(server);
+        TransportFixture {
+            transport: Box::new(client(2, 1)),
+            peer,
+            stop: Box::new(move || server.lock().unwrap().stop()),
+        }
+    }
+
+    #[test]
+    fn conformance_mutual_on_loopback() {
+        transport(&mutual);
+    }
+
+    #[test]
+    fn live_conformance_mutual_on_loopback() {
+        live(&mutual);
+    }
+
+    /// Programs of one machine share its address, so the address alone
+    /// proves nothing, either way.
+    #[test]
+    fn another_program_at_a_devices_address_is_neither_served_nor_believed() {
+        let server = proving(sample_served(&[b"x".to_vec()], Hash([5; 32]), VERSION));
+        let peer = server.addr().to_string();
+        let x = crate::hash::h(b"x");
+        let get = |t: &dyn Transport| {
+            let mut s = t.connect(&peer)?;
+            assert_eq!(s.hello(&Hash::ZERO)?, Hash([5; 32]));
+            s.get(&[x])?.remove(0)
+        };
+        assert_eq!(get(&client(2, 1)).unwrap(), b"x");
+        let r = get(&client(3, 1));
+        assert!(matches!(r, Err(Error::Unavailable(_))), "elsewhere: {r:?}");
+        let r = get(&client(2, 4));
+        assert!(matches!(r, Err(Error::Invalid(_))), "an impostor: {r:?}");
+        let r = get(&Tcp::default());
+        assert!(matches!(r, Err(Error::Invalid(_))), "no key: {r:?}");
+
+        let none = Server::mutual(
+            loopback(),
+            Box::new(|_| Vec::new()),
+            secret(1),
+            sample_served(&[], Hash::ZERO, VERSION),
+        );
+        let peer = none.as_ref().unwrap().addr().to_string();
+        let r = client(2, 1)
+            .connect(&peer)
+            .and_then(|mut s| s.hello(&Hash::ZERO));
+        assert!(matches!(r, Err(Error::Unavailable(_))), "address: {r:?}");
     }
 
     #[cfg(feature = "fips")]

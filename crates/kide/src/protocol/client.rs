@@ -5,7 +5,7 @@
 use super::agree;
 use super::frame::{Decoder, Greeting, Msg, brief, encode};
 use super::live::{Kind, Streams, is_live, settle};
-use crate::auth::Secret;
+use crate::auth::{PeerKey, Secret, verify_server};
 use crate::error::{Error, Result};
 use crate::format::FORMAT;
 use crate::hash::Hash;
@@ -32,6 +32,8 @@ pub enum Event {
 enum Phase {
     New,
     Greeting,
+    /// Waiting for the server to prove its key; its root and challenge.
+    Proving(Hash, [u8; 32]),
     Ready,
     Closed,
 }
@@ -60,6 +62,8 @@ impl Asked {
 pub struct Client {
     /// The key that answers a challenge, and the server's name as signed.
     key: Option<(Arc<Secret>, String)>,
+    /// The key the server must prove, and the challenge it is sent.
+    expects: Option<(PeerKey, [u8; 32])>,
     phase: Phase,
     decoder: Decoder,
     out: Vec<u8>,
@@ -84,6 +88,7 @@ impl Client {
     pub fn new() -> Client {
         Client {
             key: None,
+            expects: None,
             phase: Phase::New,
             decoder: Decoder::default(),
             out: Vec::new(),
@@ -101,6 +106,17 @@ impl Client {
         Client {
             key: Some((secret, server.to_string())),
             ..Client::new()
+        }
+    }
+
+    /// Accepts only a server that proves `key`, answering the fresh, non-zero
+    /// `challenge`, before this client answers the server's own; for a client
+    /// made `with_key`, over a transport that does not authenticate the
+    /// server (§4.2).
+    pub fn expecting(self, key: PeerKey, challenge: [u8; 32]) -> Client {
+        Client {
+            expects: Some((key, challenge)),
+            ..self
         }
     }
 
@@ -123,7 +139,8 @@ impl Client {
         if self.phase != Phase::New {
             return protocol("a second Hello");
         }
-        self.send(&Msg::Hello(Greeting::new(*root, self.format, [0; 32])))?;
+        let challenge = self.expects.map_or([0; 32], |e| e.1);
+        self.send(&Msg::Hello(Greeting::new(*root, self.format, challenge)))?;
         self.phase = Phase::Greeting;
         Ok(())
     }
@@ -213,7 +230,8 @@ impl Client {
     /// Takes received bytes. A server's challenge is answered with Auth.
     /// No common protocol version or another folder format is
     /// `Incompatible`, and a challenge without a key `Invalid`; both queue
-    /// Bye. An unexpected or malformed message is `Protocol`.
+    /// Bye. A server that does not prove the key expected of it is `Invalid`,
+    /// before its root is told. An unexpected or malformed message is `Protocol`.
     pub fn receive(&mut self, bytes: &[u8]) -> Result<Vec<Event>> {
         self.decoder.push(bytes);
         let mut events = Vec::new();
@@ -259,6 +277,23 @@ impl Client {
         self.send(&auth)
     }
 
+    /// Whether `sig` proves the server to be the one expected.
+    fn is_expected(&self, key: &PeerKey, sig: &[u8; 64]) -> bool {
+        let (Some((want, mine)), Some((_, server))) = (&self.expects, &self.key) else {
+            return false;
+        };
+        key == want && verify_server(key, server, mine, sig)
+    }
+
+    /// The server's Hello is accepted: answers its challenge, if any.
+    fn greeted(&mut self, root: Hash, challenge: &[u8; 32]) -> Result<Option<Event>> {
+        if *challenge != [0; 32] {
+            self.answer(challenge)?;
+        }
+        self.phase = Phase::Ready;
+        Ok(Some(Event::Hello(root)))
+    }
+
     fn handle(&mut self, m: Msg) -> Result<Option<Event>> {
         if self.phase == Phase::Greeting {
             return match m {
@@ -269,16 +304,33 @@ impl Client {
                         self.bye()?;
                     }
                     self.agreed = Some(agreed?);
-                    if theirs.challenge != [0; 32] {
-                        self.answer(&theirs.challenge)?;
+                    if self.expects.is_some() {
+                        self.phase = Phase::Proving(theirs.root, theirs.challenge);
+                        return Ok(None);
                     }
-                    self.phase = Phase::Ready;
-                    Ok(Some(Event::Hello(theirs.root)))
+                    self.greeted(theirs.root, &theirs.challenge)
                 }
                 m => protocol(format!("expected Hello, got {}", brief(&m))),
             };
         }
+        if let Phase::Proving(root, challenge) = self.phase {
+            return match m {
+                Msg::Auth { key, sig } => {
+                    if !self.is_expected(&key, &sig) {
+                        self.bye()?;
+                        return Err(Error::Invalid(
+                            "the server did not prove the key of the configured device".into(),
+                        ));
+                    }
+                    self.greeted(root, &challenge)
+                }
+                m => protocol(format!("expected Auth, got {}", brief(&m))),
+            };
+        }
         if is_live(&m) {
+            if self.phase == Phase::Closed && self.kind == Some(Kind::Live) {
+                return Ok(None); // sent before the server read our Bye
+            }
             if self.phase != Phase::Ready || self.kind != Some(Kind::Live) {
                 return protocol(format!("unexpected {}", brief(&m)));
             }
@@ -436,6 +488,29 @@ mod tests {
         f.extend(old);
         let r = c.receive(&f);
         assert!(matches!(r, Err(Error::Incompatible(m)) if m.contains("update the peer")));
+    }
+
+    #[test]
+    fn a_live_message_that_crosses_bye_is_dropped() {
+        let update = || {
+            frames(&[Msg::LiveUpdate {
+                name: "doc".into(),
+                bytes: b"x".to_vec(),
+            }])
+        };
+        let start = || {
+            let mut c = Client::new();
+            c.hello(&Hash::ZERO).unwrap();
+            c.receive(&frames(&[hello(PROTOCOL)])).unwrap();
+            c
+        };
+        let mut live = start();
+        live.ping().unwrap();
+        live.bye().unwrap();
+        assert!(live.receive(&update()).unwrap().is_empty());
+        let mut pull = start();
+        pull.bye().unwrap();
+        assert!(pull.receive(&update()).is_err(), "never a live session");
     }
 
     #[test]

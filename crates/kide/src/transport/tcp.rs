@@ -1,9 +1,11 @@
 //! `Tcp`, the client: one TCP connection per session (§4.2) to a peer given
 //! as `address:port`, and a 30-second limit on every read and write.
+//! `Mutual`: the same, with both ends proving their keys.
 
 use super::driver::Blocking;
 use super::live::{Close, PING, connect};
-use super::net_err;
+use super::{net_err, nonce};
+use crate::auth::{PeerKey, Secret};
 use crate::error::{Error, Result};
 use crate::iface::{Live, LiveEvents, Session, Transport};
 use crate::protocol::Client;
@@ -46,6 +48,38 @@ impl Transport for Tcp {
         let reader = stream.try_clone().map_err(net_err)?;
         let close = closer(&stream)?;
         connect(reader, stream, Client::new(), close, events, PING)
+    }
+}
+
+/// TCP where the address tells the machine but not the program behind it
+/// (FIPS, §4.2): the server must prove `server`'s key, and then this end
+/// answers with `key`. Both sign the server's address and port as its name.
+pub struct Mutual {
+    pub tcp: Tcp,
+    pub key: Arc<Secret>,
+    pub server: PeerKey,
+}
+
+impl Mutual {
+    fn client(&self, stream: &TcpStream) -> Result<Client> {
+        let name = stream.peer_addr().map_err(net_err)?.to_string();
+        Ok(Client::with_key(self.key.clone(), &name).expecting(self.server, nonce()?))
+    }
+}
+
+impl Transport for Mutual {
+    fn connect(&self, peer: &str) -> Result<Box<dyn Session>> {
+        let stream = self.tcp.open(peer)?;
+        let client = self.client(&stream)?;
+        Ok(Box::new(Blocking::with(stream, client)))
+    }
+
+    fn live(&self, peer: &str, events: LiveEvents) -> Result<Arc<dyn Live>> {
+        let stream = self.tcp.open(peer)?;
+        let client = self.client(&stream)?;
+        let reader = stream.try_clone().map_err(net_err)?;
+        let close = closer(&stream)?;
+        connect(reader, stream, client, close, events, PING)
     }
 }
 
