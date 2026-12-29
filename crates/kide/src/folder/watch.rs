@@ -24,15 +24,18 @@ pub fn watch(
     skip: impl Fn(&str) -> bool + Send + 'static,
     changed: impl Fn() + Send + 'static,
 ) -> Result<()> {
+    // FSEvents reports real paths, whatever path was asked for.
+    let root = root
+        .canonicalize()
+        .map_err(|e| Error::Unavailable(format!("watch {}: {e}", root.display())))?;
     let (tx, rx) = channel::<notify::Result<Event>>();
     let mut watcher = notify::recommended_watcher(move |e| {
         let _ = tx.send(e);
     })
     .map_err(|e| Error::Unavailable(format!("watch: {e}")))?;
     watcher
-        .watch(root, RecursiveMode::Recursive)
+        .watch(&root, RecursiveMode::Recursive)
         .map_err(|e| Error::Unavailable(format!("watch {}: {e}", root.display())))?;
-    let root = root.to_path_buf();
     thread::spawn(move || {
         let _keep = watcher; // watching ends when it is dropped
         let counts = |e: &notify::Result<Event>| match e {
@@ -120,6 +123,18 @@ mod tests {
         assert!(wakes(&rx), "a write in a directory made after the start");
         fs::remove_file(tmp.path().join("new/deep/x.md")).unwrap();
         assert!(wakes(&rx), "a deletion");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_folder_behind_a_symlink_wakes_it() {
+        let tmp = TempDir::new("watch-link");
+        fs::create_dir(tmp.path().join("real")).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink("real", &link).unwrap();
+        let rx = watched(&link);
+        fs::write(link.join("note.md"), b"x").unwrap();
+        assert!(wakes(&rx), "macOS reports the path without the link");
     }
 
     #[test]

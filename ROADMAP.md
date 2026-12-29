@@ -31,7 +31,7 @@ Every commit carries its contributor's DCO `Signed-off-by`, as CONTRIBUTING requ
 
 ## 2. FIPS mesh sync
 
-An experimental IPv6/TCP integration already exists: `transport/fips.rs` derives a FIPS address from a public key; the CLI connects over TCP, admits configured source addresses, and has both ends prove their device keys, since one FIPS node serves every program on its machine. Its host-interface/firewall assumption is documented. Unit tests are not a two-machine mesh acceptance result.
+An IPv6/TCP integration exists: `transport/fips.rs` derives a FIPS address from a public key; the CLI connects over TCP, admits configured source addresses, and has both ends prove their device keys, since one FIPS node serves every program on its machine. Its host-interface/firewall assumption is documented. It syncs both ways between two machines through their own FIPS v0.6.0 nodes; [docs/fips-mesh.md](docs/fips-mesh.md) records the runs, also with Spaces.
 
 First pin and verify the FIPS version and supported interface. [FIPS upstream](https://github.com/jmcorgan/fips) now documents both IPv6/TUN and native key-addressed datagrams. The existing adapter is the cheapest first validation path. Evaluate a native adapter after that evidence; datagrams require an explicit reliable, ordered, bounded session design, not just replacing a TCP address.
 
@@ -41,7 +41,7 @@ Acceptance:
 - Disconnected concurrent edits converge after reconnect; prose merge, binary conflicts, moves and missing/corrupt objects preserve the existing guarantees.
 - Peer restart and route disruption recover with bounded retries/queues. Refused peers cannot read folders.
 - Document and verify the identity boundary and host assumptions. FIPS peer authentication does not grant folder access.
-- Record exact Kide/FIPS revisions, topology, commands and results in a reproducible recipe. Keep the experimental label until this passes.
+- Record exact Kide/FIPS revisions, topology, commands and results in a reproducible recipe.
 
 FIPS supplies mesh routing, discovery and network encryption. Kide supplies object verification, causal versions, merge and replication. The host chooses trusted peers and folder grants. Kota separately decides how its accounts, spaces and offline grants map onto those hooks.
 

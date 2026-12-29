@@ -9,12 +9,16 @@ const RULE: &str = "the host must drop packets addressed to its own FIPS \
     included; without it, a packet with a forged FIPS source address could \
     arrive over another network";
 
-/// The start-up warning of a FIPS server listening on `addr`, with an
-/// nftables rule for it. Reading the firewall needs privileges (`nft list
+/// The start-up warning of a FIPS server listening on `addr`; on Linux with
+/// an nftables rule for it. Reading the firewall needs privileges (`nft list
 /// ruleset` needs CAP_NET_ADMIN), so the rule is never confirmed and the
 /// warning always given; it names the interface that holds `addr`, from
 /// `/proc/net/if_inet6`.
 pub fn warning(addr: &Ipv6Addr) -> String {
+    let what = format!("warning: Kide cannot check this: {RULE}");
+    if !cfg!(target_os = "linux") {
+        return format!("{what} ({addr}).");
+    }
     let table = std::fs::read_to_string("/proc/net/if_inet6").unwrap_or_default();
     let (iface, place) = match interface_in(&table, addr) {
         Some(i) => (i.clone(), format!("{addr} is on {i}")),
@@ -24,7 +28,7 @@ pub fn warning(addr: &Ipv6Addr) -> String {
         ),
     };
     format!(
-        "warning: FIPS is experimental, pending a two-machine run (C7). Kide cannot check this: {RULE} ({place}). With nftables:\n{}",
+        "{what} ({place}). With nftables:\n{}",
         nft_rule(addr, &iface)
     )
 }
@@ -66,8 +70,9 @@ mod tests {
         assert_eq!(interface_in("garbage", &a), None);
         let w = warning(&"fd00::1".parse().unwrap());
         assert!(w.contains("addressed to its own FIPS address"), "{w}");
-        assert!(
+        assert_eq!(
             w.contains("ip6 daddr fd00::1 iifname != \"fips0\" drop"),
+            cfg!(target_os = "linux"),
             "{w}"
         );
         assert_eq!(

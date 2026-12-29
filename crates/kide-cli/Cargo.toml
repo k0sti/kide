@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [features]
 default = ["fips", "watch"]
-# Experimental FIPS transport (§4.2).
+# FIPS transport (§4.2).
 fips = ["kide/fips"]
 # Scanning as soon as the folder changes (§5.8).
 watch = ["kide/watch"]

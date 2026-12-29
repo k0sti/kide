@@ -34,11 +34,10 @@ commands, in the folder given by -C (default: the current directory):
                               intervals until killed (a kill is safe at any moment)
 
 QUIC with device keys and pinned TLS certificates is the default. Plain TCP is
-for local testing only. FIPS is experimental until tested between two machines.
-With transport fips, the host must drop packets addressed to its
-own FIPS address that arrive on any interface other than the FIPS one, loopback
-included, for example with an nftables rule. Kide cannot check this; serve and
-run warn about it at start-up and print the rule with the address filled in.";
+for local testing only. With transport fips, the host must drop packets
+addressed to its own FIPS address that arrive on any interface other than the
+FIPS one, loopback included, for example with an nftables rule. Kide cannot
+check this; serve and run warn about it at start-up, on Linux with the rule.";
 
 fn main() -> ExitCode {
     match Args::parse(std::env::args().skip(1)).and_then(|a| run(&a)) {

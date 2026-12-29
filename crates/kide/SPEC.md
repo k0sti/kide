@@ -169,7 +169,7 @@ The frontier is symmetric in L and R, and the merge depends only on the frontier
 ### 4.2 Transport, trust and framing
 
 - One TCP connection per session: a pull, or a live session (below). The connecting device (client) pulls from the listening one (server). Bidirectional sync means each device pulls from the other.
-- **FIPS transport** (experimental until this handshake is tested between two machines; review C7). Kide uses FIPS only as an authenticated IPv6 network, through ordinary sockets on its interface; the FIPS native datagram API is not used. One FIPS node serves a whole machine, so its address proves the machine and not the program: any program there can connect from the address, or listen on it while Kide does not run. So both ends also prove their device keys (challenge, below). A server listens on its node's FIPS address, refuses a connection before Hello unless the source is the FIPS address of a configured device's node (§5.8), and then admits only the key of a device that is at that address when it proves the key; a client accepts only a server that proves the key of the device it connects to. The node's key may be the device's own, or another. The FIPS address of a Nostr public key P is `0xfd ‖ H(P as 32-byte x-only key)[0..15]`. FIPS authenticates every packet with a Noise XK session and rebuilds the source address from that session, so a connection from such an address over FIPS proves that the machine holds the key. A host **must** drop packets addressed to its own FIPS address that arrive on any interface other than the FIPS one, loopback included. FIPS addresses fill all of `fd00::/8`, which other networks also use (Tailscale's `fd7a:115c:a1e0::/48`, for example), so the rule names the one address, not the range; it matches what FIPS's own DNS responder does. The FIPS baseline firewall polices only the FIPS interface and does not do this. With nftables, for an interface `fips0`:
+- **FIPS transport** (optional). Kide uses FIPS only as an authenticated IPv6 network, through ordinary sockets on its interface; the FIPS native datagram API is not used. One FIPS node serves a whole machine, so its address proves the machine and not the program: any program there can connect from the address, or listen on it while Kide does not run. So both ends also prove their device keys (challenge, below). A server listens on its node's FIPS address, refuses a connection before Hello unless the source is the FIPS address of a configured device's node (§5.8), and then admits only the key of a device that is at that address when it proves the key; a client accepts only a server that proves the key of the device it connects to. The node's key may be the device's own, or another. The FIPS address of a Nostr public key P is `0xfd ‖ H(P as 32-byte x-only key)[0..15]`. FIPS authenticates every packet with a Noise XK session and rebuilds the source address from that session, so a connection from such an address over FIPS proves that the machine holds the key. A host **must** drop packets addressed to its own FIPS address that arrive on any interface other than the FIPS one, loopback included. FIPS addresses fill all of `fd00::/8`, which other networks also use (Tailscale's `fd7a:115c:a1e0::/48`, for example), so the rule names the one address, not the range; it matches what FIPS's own DNS responder does. The FIPS baseline firewall polices only the FIPS interface and does not do this. With nftables, for an interface `fips0`:
 
   ```
   table inet kide {
@@ -512,7 +512,7 @@ folder        = <dir>       # the synchronised directory, if not the one holding
 mode          = sync        # sync (default), or send
 ignore        = <pattern>   # neither scanned nor written on this device; repeatable
 sync          = <pattern>   # synced although an earlier ignore covers it; repeatable
-transport     = quic        # default; fips is experimental; plain is for local tests (§4.2)
+transport     = quic        # default; or fips; plain is for local tests (§4.2)
 self          = npub1… 192.0.2.10:7840 # this device
 device        = npub1… 192.0.2.11:7840 <certificate-sha256> # an own device: pulled from, and allowed to pull; repeatable; at most W − 1 = 31 (§3.1)
 port          = 7839        # fips: the port on every device's FIPS address
@@ -649,9 +649,9 @@ vm moves v1 from `a.txt` to `renamed.txt`; vr restores its value forward after v
 
 **Storage, measured and not adopted.** A store indexed per level-1 node instead of per object was measured and not adopted. Its full chunk map takes as much memory as a per-object index, and edits cost about eight times more in the store; a lean form would make chunks reachable only through their node. If a per-object in-memory index (about 50 MiB per GiB of content) becomes a limit, an index on disk is the smaller change.
 
-**Round trips.** Fetch (§4.3) brings a pull down to about one round trip after Hello when the push covers the change; round trips over FIPS are still to be measured between two machines.
+**Round trips.** Fetch (§4.3) brings a pull down to about one round trip after Hello when the push covers the change; over FIPS between two machines, a new file reached the other side in 0.3 to 3 s, noticing the change included.
 
-**Transports beyond FIPS.** QUIC is the program's default transport; FIPS is optional and experimental. Over QUIC (§4.2), TLS authenticates the server and the challenge the client; read rights (§4.2) let a server with several readers serve each only what it may read.
+**Transports beyond FIPS.** QUIC is the program's default transport; FIPS is optional. Over QUIC (§4.2), TLS authenticates the server and the challenge the client; read rights (§4.2) let a server with several readers serve each only what it may read.
 
 **FIPS use.** FIPS provides authentication of machines, encryption, routing and discovery; Kide relies on nothing else from it.
 

@@ -65,7 +65,7 @@ folder        = /path/dir   # the directory synchronised, if not this one
 mode          = sync        # or send: scan and serve only, never write into the folder
 ignore        = .obsidian   # neither scanned nor written here; repeatable; * matches within a name
 sync          = .obsidian/*.json   # synced although an earlier ignore covers it; the last rule decides
-transport     = quic        # default; or fips (experimental), plain (local tests)
+transport     = quic        # default; or fips, plain (local tests)
 self          = npub1… 192.0.2.10:7840 # this device
 device        = npub1… 192.0.2.11:7840 <certificate-sha256> # another own device; repeatable
 port          = 7839        # fips: the port on every device's FIPS address
@@ -86,7 +86,7 @@ transport. Keep `.kide/device.key` and `.kide/tls.key` private. Pinned certifica
 last 14 days: stop, run `kide renew-tls`, exchange the new certificate hash,
 update peers' device lines and restart. See the root README for two machines.
 
-**FIPS transport** (experimental until this handshake is tested between two machines). Every program on a machine shares its one FIPS node, which encrypts the traffic and proves the machine; Kide proves the device keys itself, at both ends. Write `self = <npub> <node npub>` and `device = <npub> <node npub>`, or the device's key alone where the node uses the same one; keep `.kide/device.key` private. A server accepts only configured devices' keys, each from its own node's address. That address check is sound only if **the host drops packets addressed to its own FIPS address that arrive on any interface other than the FIPS one, loopback included**: otherwise a packet with a forged FIPS source address could arrive over another network. The rule names the one address, not `fd00::/8`, which other networks such as Tailscale also use. With nftables, for an interface `fips0`:
+**FIPS transport** (optional). Every program on a machine shares its one FIPS node, which encrypts the traffic and proves the machine; Kide proves the device keys itself, at both ends. Write `self = <npub> <node npub>` and `device = <npub> <node npub>`, or the device's key alone where the node uses the same one; keep `.kide/device.key` private. A server accepts only configured devices' keys, each from its own node's address. That address check is sound only if **the host drops packets addressed to its own FIPS address that arrive on any interface other than the FIPS one, loopback included**: otherwise a packet with a forged FIPS source address could arrive over another network. The rule names the one address, not `fd00::/8`, which other networks such as Tailscale also use. With nftables, for an interface `fips0`:
 
 ```
 table inet kide {

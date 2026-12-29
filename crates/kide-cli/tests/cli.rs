@@ -417,12 +417,14 @@ fn run_in_fips_states_the_address_rule() {
     let rule = "must drop packets addressed to its own FIPS address";
     assert!(err.contains(rule), "{err}");
     let own = kide::transport::fips::address(&key(1).0);
-    assert!(
+    assert!(err.contains(&own.to_string()), "{err}");
+    assert_eq!(
         err.contains(&format!("ip6 daddr {own} iifname != ")),
+        cfg!(target_os = "linux"),
         "{err}"
     );
     let help = String::from_utf8_lossy(&kide(&[]).stderr).into_owned();
-    let wrapped = "own FIPS address that arrive on any interface other than the FIPS one";
+    let wrapped = "addressed to its own FIPS address that arrive on any interface";
     assert!(help.contains(wrapped), "{help}");
 }
 

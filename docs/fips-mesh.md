@@ -2,10 +2,10 @@
 
 The pinned IPv6/TCP adapter passed the Linux–macOS acceptance run on
 2026-12-15, including offline conflicts, unavailable objects, restart, route
-disruption and refused peers. That run used FIPS v0.5.3. The current pin, v0.6.0,
-has passed the isolated Linux test only, as has the device-key challenge Kide now
-requires at both ends; repeat the two-machine run before relying on either between
-hosts. No Kota service participates in the data path.
+disruption and refused peers. That run used FIPS v0.5.3 and a rootless FIPS node
+on Linux. On 2026-12-29 Kide synced both ways between two machines over their own
+FIPS v0.6.0 nodes, with the device-key challenge at both ends (below). No Kota
+service participates in the data path.
 This validates the tested hosts and firewall boundary, not arbitrary host policy
 or the native datagram API.
 
@@ -16,8 +16,8 @@ or the native datagram API.
 | Kide CLI under test | `7adbe8988d56408a8c526d0681fb163e59303540` (format/protocol 8); macOS built parent `fa695c1a734dd6ceff7d01cd92c7e7b01fe05deb`, identical production code |
 | Linux UDP bridge | `e1c7a1a2092770c04d80557cf3ea11fcaa59ed84` (adds firewall-denial recovery; no Rust change) |
 | Darwin host configuration | nix-config `a3fcfad37e286e3ab1090def0e6c8ebbc39bae78` |
-| FIPS, current pin | [v0.6.0, `adff28a104951e4aa68809ae07cf960a15831183`](https://github.com/jmcorgan/fips/tree/adff28a104951e4aa68809ae07cf960a15831183): isolated Linux test, 2026-12-28 |
-| FIPS, two-machine run | [v0.5.3, `f4a5b4a8e61e340e6be7551608109a5c399f8353`](https://github.com/jmcorgan/fips/tree/f4a5b4a8e61e340e6be7551608109a5c399f8353) |
+| FIPS, current pin | [v0.6.0, `adff28a104951e4aa68809ae07cf960a15831183`](https://github.com/jmcorgan/fips/tree/adff28a104951e4aa68809ae07cf960a15831183): isolated Linux test, 2026-12-28; two machines, 2026-12-29 |
+| FIPS, two-machine run of 2026-12-15 | [v0.5.3, `f4a5b4a8e61e340e6be7551608109a5c399f8353`](https://github.com/jmcorgan/fips/tree/f4a5b4a8e61e340e6be7551608109a5c399f8353) |
 | FIPS build | Its checked-in `Cargo.lock`, `flake.lock`, Rust 1.94.1 toolchain |
 | Local host | Linux x86_64, unprivileged user/network namespaces, `/dev/net/tun` |
 
@@ -28,8 +28,8 @@ npubs and UDP underlay endpoints. DNS, Nostr rendezvous and native datagrams
 are disabled in the fixture. The pin's `address.rs`, `node_addr.rs` and
 `key.rs` in `crates/fips-core/src/identity/` implement the same address derivation as Kide.
 
-The Linux host's pre-existing FIPS binary reports 0.4.0-dev; it is not the binary used
-for this test, and its service/configuration is not changed by the fixture.
+At the time of the first runs the Linux host had a FIPS binary of its own, 0.4.0-dev;
+the fixture neither used it nor changed its service or configuration.
 
 ## Reproduce the isolated Linux test
 
@@ -146,7 +146,65 @@ recover dropped hints. A focused burst test exercises 100,000 notifications and
 the shutdown path. These are source-level bounds, not a measured memory ceiling
 under hostile load or a claim about all internal FIPS queues.
 
-## Real machines: passed 2026-12-15
+## The hosts' own nodes: passed 2026-12-29
+
+Linux (NixOS 27.05) and macOS 15.6.1 each ran FIPS v0.6.0 as a system service, one
+node for the whole machine. Both dial a third node, which forwards between them
+and runs no Kide. Kide used device keys of its own, not the nodes' keys.
+
+| Linux serves, macOS pulls | Result |
+| --- | --- |
+| First pull, 20 MB | Equal roots, 25.1 s |
+| Another device key at the admitted address | Refused by the server; no files received |
+| Another program listening at the Linux address | macOS refuses it: it did not prove the key |
+| No server | The pull fails; HEAD unchanged |
+| Offline edits on both | Prose merged, both binary versions kept |
+| 35 s without a server | The daemon recovers by itself, in 26.5 s |
+
+| Both run the daemon, with default intervals (with the watcher fix below) | Result |
+| --- | --- |
+| Different files at the start | Each gets the other's; equal roots |
+| New file, macOS → Linux and back, ten times each | 0.3 to 2.3 s and 0.3 to 3.0 s |
+| Edits to one file at the same time | Merged on both, 0.6 s |
+| A deletion | Applied on the other side |
+| Edits and a deletion while both were off | Merged on both; no conflict copies |
+| Integrity | Both folders verify |
+
+The first run of the second table took 3 to 10 s from macOS to Linux: the watcher
+ignored changes in a folder reached through a symlink, so only the periodic scan
+found them. The times above are with that fixed.
+
+The macOS firewall blocks connections from the Mac to its own FIPS address on
+Kide's port, and opens the port on the FIPS interface only. The Linux host got the
+nftables rule for its own address after these runs. With it, a listener on Kide's
+port there answered the Mac and not a program on the Linux host. All folders held
+synthetic data. Not tested here: missing and corrupt objects, and restarts of
+the FIPS node (see the earlier run).
+
+### Spaces
+
+The same two nodes, with `crates/kide-spaces/examples/fips_peer.rs` as the peer:
+one folder per person's device, served by one machine and pulled by the other.
+Alice owns a group; bob and fay edit, viv reads. Bob's laptop, viv and gina are on
+macOS, the others on Linux.
+
+| Exercise | Result |
+| --- | --- |
+| Bob's laptop pulls the Space from alice | Content arrives |
+| A stranger on bob's machine; a device of bob's listed on another node; an unlisted key | Refused; no content |
+| A server that proves another member's device than the one asked for | Refused by the client |
+| Offline edits by alice and bob | Merged on both |
+| Viv pulls concurrent edits of fay and alice, and passes them on | The merge is taken; a file of viv's own is not |
+| Bob removes the laptop from the device list | Refused; its later edit is held, its earlier one stays |
+| Alice removes viv | Refused; nothing new arrives |
+| Gina is a guest of a private Space in the group, and edits | Alice gets the edit; the group refuses gina, the Space refuses bob |
+| Alice dismisses gina | Refused; the later edit is held |
+
+Each server was started after the change of rights it was to apply. Removal
+during an open session is tested on one machine only
+(`devices_of_members_connect_over_fips`).
+
+## Rootless Linux node: passed 2026-12-15
 
 ```mermaid
 flowchart LR
