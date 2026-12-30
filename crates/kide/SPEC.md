@@ -613,7 +613,7 @@ A snapshot may hold any file of the folder, as it was at any time. So whoever ma
 
 | Kind | Meaning | What the tree gets |
 |---|---|---|
-| `content` | Both changed the same lines | Both, and the base, between `<<<<<<<`, `|||||||`, `=======` and `>>>>>>>` |
+| `content` | Both changed the same lines, or have different texts and no agreed base, even if one is empty | Both, and the base, between `<<<<<<<`, `|||||||`, `=======` and `>>>>>>>` |
 | `binary` | Both changed a file that is no text, or is over 16 MiB | Ours |
 | `mode` | Both made the file, one of them executable | Ours |
 | `type` | One of the two is a link | Ours |

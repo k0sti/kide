@@ -3,10 +3,19 @@
 use super::{Clash, hunks, lines, merge3_with};
 
 /// `merge3` for code (§5.10): changes that overlap or touch are a clash,
-/// marked in the text; also returns how many there are.
-pub(crate) fn merge3_marked(base: &[u8], a: &[u8], b: &[u8]) -> Option<(Vec<u8>, usize)> {
+/// marked in the text; also returns how many there are. Without a base,
+/// different texts always clash, also if one is empty.
+pub(crate) fn merge3_marked(base: Option<&[u8]>, a: &[u8], b: &[u8]) -> Option<(Vec<u8>, usize)> {
     let mut m = Marked(0);
-    let out = merge3_with(base, a, b, &mut m)?;
+    let mut out = merge3_with(base.unwrap_or_default(), a, b, &mut m)?;
+    if base.is_none() && m.0 == 0 && a != b {
+        let [a, b] = [a, b].map(|t| match t.is_empty() || t.ends_with(b"\n") {
+            true => t.to_vec(),
+            false => [t, b"\n"].concat(),
+        });
+        out.clear();
+        m.write(b"", &a, &b, &mut out);
+    }
     Some((out, m.0))
 }
 

@@ -174,8 +174,23 @@ fn random_diffs_are_longest_common_subsequences() {
 }
 
 fn marked(o: &str, a: &str, b: &str) -> (String, usize) {
-    let (m, n) = merge3_marked(o.as_bytes(), a.as_bytes(), b.as_bytes()).unwrap();
+    let (m, n) = merge3_marked(Some(o.as_bytes()), a.as_bytes(), b.as_bytes()).unwrap();
     (String::from_utf8(m).unwrap(), n)
+}
+
+#[test]
+fn without_a_base_different_texts_always_clash() {
+    let none = |a: &str, b: &str| {
+        let (m, n) = merge3_marked(None, a.as_bytes(), b.as_bytes()).unwrap();
+        (String::from_utf8(m).unwrap(), n)
+    };
+    let want = "<<<<<<< ours\n||||||| base\n=======\nb\n>>>>>>> theirs\n";
+    assert_eq!(none("", "b\n"), (want.into(), 1));
+    assert_eq!(none("", "b"), (want.into(), 1));
+    for (a, b) in [("b\n", ""), ("a\n", "b\n"), ("a", "a\n")] {
+        assert_eq!(none(a, b).1, 1, "{a:?} {b:?}");
+    }
+    assert_eq!(none("a\n", "a\n"), ("a\n".into(), 0));
 }
 
 #[test]

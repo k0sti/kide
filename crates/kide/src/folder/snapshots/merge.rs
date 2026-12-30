@@ -209,15 +209,13 @@ impl Merger<'_> {
             (out.root, out.size) = (b.root, b.size);
             return Ok((out, conflicts));
         }
-        let base = match o {
-            Some(o) => self.text(o)?,
-            None => Some(Vec::new()),
-        };
-        let (Some(base), Some(x), Some(y)) = (base, self.text(a)?, self.text(b)?) else {
+        let base = o.map(|o| self.text(o)).transpose()?;
+        // `Some(None)`: there is a base, but it is no text.
+        let (false, Some(x), Some(y)) = (base == Some(None), self.text(a)?, self.text(b)?) else {
             conflicts.push("binary");
             return Ok((out, conflicts));
         };
-        let Some((text, clashes)) = merge3_marked(&base, &x, &y) else {
+        let Some((text, clashes)) = merge3_marked(base.flatten().as_deref(), &x, &y) else {
             conflicts.push("binary"); // too different to compare
             return Ok((out, conflicts));
         };
@@ -249,7 +247,8 @@ fn text(store: &dyn ObjectStore, e: &TreeEntry) -> Result<Option<Vec<u8>>> {
 
 /// Makes the merged paths a tree again: an empty directory that has files
 /// now goes, and a file where a directory is goes too, as a conflict; with
-/// `base`, all that is there or was becomes disputed.
+/// `base`, all that is there or was becomes disputed. An empty directory
+/// stays disputed if it was, or if only disputed paths are below it.
 fn nest(files: &mut Files, conflicts: &mut Vec<Conflict>, base: Option<&Files>) {
     let paths: Vec<String> = files.keys().cloned().collect();
     let below = |p: &str, files: &Files| {
@@ -262,7 +261,15 @@ fn nest(files: &mut Files, conflicts: &mut Vec<Conflict>, base: Option<&Files>) 
         if !files.contains_key(&path) || !below(&path, files) {
             continue;
         }
-        files.remove(&path);
+        let was = files.remove(&path);
+        if path.ends_with('/') {
+            let from = files.range(path.clone()..);
+            let mut there = from.take_while(|(q, _)| q.starts_with(&path));
+            let unsure = there.all(|(_, s)| *s == Side::Disputed);
+            if unsure || was == Some(Side::Disputed) {
+                files.insert(path.clone(), Side::Disputed);
+            }
+        }
         if let Some(base) = base.filter(|_| !path.ends_with('/')) {
             let dir = format!("{path}/");
             let here = |p: &str| p == path || p.starts_with(&dir);

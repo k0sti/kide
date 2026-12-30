@@ -234,7 +234,7 @@ fn what_two_sides_settled_differently_is_a_conflict_again() {
 #[test]
 fn what_three_sides_settled_differently_is_a_conflict_again() {
     type Files = &'static [(&'static str, &'static str)];
-    let cases: [(Files, [Files; 3]); 3] = [
+    let cases: [(Files, [Files; 3]); 4] = [
         (
             &[("f", "\0")],
             [&[("f", "\0a")], &[("f", "\0b")], &[("f", "\0c")]],
@@ -244,6 +244,7 @@ fn what_three_sides_settled_differently_is_a_conflict_again() {
             &[("f", "x\n")],
             [&[("f", "a\n")], &[("f/g", "b\n")], &[("f/h", "c\n")]],
         ),
+        (&[("f", "x\n")], [&[], &[("f", "")], &[("f", "c\n")]]),
     ];
     for (base, sides) in cases {
         let mut fx = Fx::new();
@@ -342,4 +343,44 @@ fn a_request_brings_what_the_store_has_only_as_a_file() {
     scan(&mut f, &ws, &mut Rescan, &Platform::LINUX).unwrap();
     drop(f);
     assert_eq!(submit(r, SOON).unwrap(), Reply::Done);
+}
+
+/// As above, where an empty directory `f/` was at first, and one side goes
+/// back to it.
+#[test]
+fn a_disputed_empty_directory_stays_disputed() {
+    let mut fx = Fx::new();
+    let empty = |r: &Request| TreeEntry {
+        path: "f/".into(),
+        kind: Kind::Directory,
+        root: write_content(b"", &mut |id, b| r.store().put_known(id, b))
+            .unwrap()
+            .id,
+        size: 0,
+    };
+    let mut time = 100;
+    let mut dir = |fx: &Fx, parents: &[Hash]| {
+        let mut r = Request::new(&fx.share).unwrap();
+        let mut put = |id: &Hash, b: &[u8]| r.store().put_known(id, b);
+        let tree = build_tree(&[empty(&r)], &mut put).unwrap().id;
+        time += 1;
+        let s = Snapshot {
+            parents: parents.to_vec(),
+            time,
+            ..bare(tree)
+        };
+        r.add(&s).unwrap();
+        assert_eq!(submit(r, SOON).unwrap(), Reply::Done);
+        s.id().unwrap()
+    };
+    let o = dir(&fx, &[]);
+    let sides = [("f", "a\n"), ("f/g/i", "b\n"), ("f", "c\n")];
+    let s = sides.map(|f| fx.take(&[f], &[o], None, None));
+    let x = fx.take(&[], &s, None, None);
+    let y = dir(&fx, &[s[2], s[1], s[0]]);
+    let f = fx.folder();
+    for (a, b) in [(x, y), (y, x)] {
+        let m = merge(&*f.store, &fx.set(), &a, &b).unwrap();
+        assert!(!m.conflicts.is_empty());
+    }
 }
