@@ -17,6 +17,9 @@ use crate::load::{self, split_children};
 use crate::walk::{Child, Data, Kind, children, join};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+mod assumed;
+use assumed::Assumed;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FetchReport {
     /// Ids sent in Get requests.
@@ -54,7 +57,9 @@ pub enum Request {
 /// `store`, through `staging`: first a Fetch of what the roots in `have`,
 /// whose closures are stored, do not reach, then whatever the push left out.
 /// Objects staged by an interrupted fetch are used without fetching them
-/// again, while their children are still walked.
+/// again, while their children are still walked. What the store had already
+/// is then checked (`Walk::check`); if something it needs is absent, the
+/// whole tree is walked once for it, and nothing is stored if it stays so.
 pub fn fetch(
     session: &mut dyn Session,
     store: &dyn ObjectStore,
@@ -64,6 +69,15 @@ pub fn fetch(
     have: &[Hash],
 ) -> Result<FetchReport> {
     let mut w = Walk::new(store, staging, profile, root).with_fetch(have.to_vec(), Vec::new());
+    drive(session, &mut w)?;
+    if !w.check(have)? {
+        w = w.again();
+        drive(session, &mut w)?;
+    }
+    w.commit()
+}
+
+fn drive(session: &mut dyn Session, w: &mut Walk<'_>) -> Result<()> {
     while let Some(r) = w.request()? {
         match &r {
             Request::Get(ids) => w.answer(session.get(ids)?)?,
@@ -71,7 +85,7 @@ pub fn fetch(
             Request::Fetch { want, have, scope } => w.pushed(session.fetch(want, have, scope)?)?,
         }
     }
-    w.commit()
+    Ok(())
 }
 
 /// The fetch of one root, driven by the caller: `request` hands out requests,
@@ -97,6 +111,12 @@ pub struct Walk<'a> {
     seen: HashSet<Item>,
     /// The children of every walked object, for the commit order.
     edges: HashMap<Hash, Vec<Hash>>,
+    /// Whether a whole walk descends into stored objects.
+    through: bool,
+    /// The stored objects a whole walk did not descend into.
+    assumed: Assumed,
+    /// How many layers were begun.
+    depth: usize,
     /// Walked objects that are staged, to commit.
     staged: HashSet<Hash>,
     /// What the server lacked, in a partial walk; never asked for again.
@@ -175,6 +195,9 @@ impl<'a> Walk<'a> {
             filter,
             seen: HashSet::from([first.clone()]),
             edges: HashMap::new(),
+            through: false,
+            assumed: Assumed::default(),
+            depth: 0,
             staged: HashSet::new(),
             absent: HashSet::new(),
             next: vec![first],
@@ -236,6 +259,28 @@ impl<'a> Walk<'a> {
             self.report.bytes += bytes.len() as u64;
         }
         Ok(())
+    }
+
+    /// Once a whole walk is done: whether everything below the stored
+    /// objects at which it stopped is stored too. What the roots in `have`
+    /// need counts as stored; best the first of them is the one most like
+    /// the root. If not, walk `again` before the commit. A partial walk
+    /// takes nothing for stored.
+    pub fn check(&self, have: &[Hash]) -> Result<bool> {
+        match assumed::check(self.store, self.profile, &self.assumed, have) {
+            Err(Error::NotFound(_)) => Ok(false),
+            r => r.map(|()| true),
+        }
+    }
+
+    /// A walk of the same root that descends into stored objects too, and
+    /// fails if the server lacks what is absent. It uses what this one
+    /// staged, and its report counts both.
+    pub fn again(self) -> Walk<'a> {
+        let mut w = Walk::with(self.store, self.staging, self.profile, &self.root, None);
+        w.through = true;
+        w.report = self.report;
+        w
     }
 
     /// Whether every request has been answered and nothing is left to walk.
@@ -313,7 +358,12 @@ impl<'a> Walk<'a> {
         self.wanted.clear();
         let mut request = Vec::new();
         for (id, kind, path) in todo {
-            if self.filter.is_none() && !self.needed(&id, kind)? || self.absent.contains(&id) {
+            if self.filter.is_none() && !self.through && !self.needed(&id, kind)? {
+                let here = self.assumed.entry(self.depth).or_default();
+                here.insert((id, kind));
+                continue;
+            }
+            if self.absent.contains(&id) {
                 continue;
             }
             if self.staging.has(&id)? {
@@ -333,6 +383,7 @@ impl<'a> Walk<'a> {
         }
         let gets = request.chunks(MAX_GET).map(|b| Request::Get(b.to_vec()));
         self.queue.extend(gets);
+        self.depth += 1;
         Ok(())
     }
 

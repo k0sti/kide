@@ -982,3 +982,166 @@ fn an_absent_id_is_missing_without_a_walk() {
         assert_eq!(store.count() - before, 0, "no read of the grants' walk");
     }
 }
+
+/// The store has one object already, as some file's content, without what
+/// it links to.
+#[test]
+fn a_fetch_brings_what_a_stored_object_lacks() {
+    let mut src = Source::new(3);
+    src.write("note.md", b"one");
+    src.scan();
+    let old = src.folder.head;
+    src.write("note.md", b"two");
+    src.write("d0/f0", b"edited");
+    src.scan();
+    let head = src.folder.head;
+    let ids = src.folder.store.ids().unwrap();
+    for id in &ids {
+        for have in [&[][..], &[old]] {
+            let t = Target::new();
+            if !have.is_empty() {
+                t.fetch(&mut *src.session(), &old).unwrap();
+            }
+            t.store.put(&src.folder.store.get(id).unwrap()).unwrap();
+            let s = &mut *connect(pushing(&src));
+            fetch(s, &t.store, &t.staging, &Manifests, &head, have).unwrap();
+            t.assert_holds(&head);
+            crate::gc::collect(&t.store, &Manifests, &[head], false).unwrap();
+        }
+    }
+    assert!(ids.len() > 15, "{}", ids.len());
+}
+
+#[test]
+fn a_fetch_fails_if_what_a_stored_object_lacks_is_nowhere() {
+    let src = Source::new(3);
+    let head = src.folder.head;
+    let (_, e) = src.folder.index.0.iter().next().unwrap();
+    let r = load::record(&*src.folder.store, &e.version).unwrap();
+    let t = Target::new();
+    t.store
+        .put(&src.folder.store.get(&e.version).unwrap())
+        .unwrap();
+    src.folder.store.remove(&r.root).unwrap();
+    for _ in 0..2 {
+        let got = t.fetch(&mut *src.session(), &head);
+        assert!(matches!(got, Err(Error::NotFound(_))), "{got:?}");
+        assert_eq!(t.store.ids().unwrap(), [e.version], "nothing is stored");
+    }
+}
+
+/// Following what the client has costs about as much as the change.
+#[test]
+fn a_small_change_reads_little_of_what_is_stored() {
+    let mut src = Source::new(0);
+    for i in 0..600 {
+        src.write(&format!("d{}/f{i}", i % 9), format!("{i}").as_bytes());
+    }
+    src.scan();
+    let old = src.folder.head;
+    let store = Gets(Arc::new(MemStore::new()), Default::default());
+    let t = Target::new();
+    let get = |src: &Source, have: &[Hash]| {
+        let (before, head) = (store.count(), src.folder.head);
+        let s = &mut *connect(pushing(src));
+        fetch(s, &store, &t.staging, &Manifests, &head, have).unwrap();
+        store.count() - before
+    };
+    get(&src, &[]);
+    src.write("d1/f1", b"edited");
+    src.scan();
+    let new = src.folder.head;
+    let few = get(&src, &[old]);
+    assert!(few < 150, "{few} of {}", store.ids().unwrap().len());
+    // What the server has is stored, while the client has gone on.
+    for have in [&[old, new][..], &[old]] {
+        let few = get(&src, have);
+        assert!(few < 150, "{few} with {have:?}");
+    }
+    assert!(get(&src, &[]) > 600, "all of it, with nothing to go by");
+
+    // One line of a large file changes.
+    let mut data = Rng::new(9).bytes(4 << 20);
+    src.write("big", &data);
+    src.scan();
+    get(&src, &[new]);
+    let old = src.folder.head;
+    data[2 << 20] ^= 1;
+    src.write("big", &data);
+    src.scan();
+    let few = get(&src, &[old]);
+    assert!(few < 100, "{few} for a large file");
+}
+
+/// Random histories, stores that have some objects without what they link
+/// to, and servers that lack some: what a fetch says is whole is, and it
+/// fails only if something is nowhere.
+#[test]
+fn a_fetch_succeeds_exactly_if_all_is_to_be_had() {
+    let mut rng = Rng::new(21);
+    let mut src = Source::new(0);
+    let mut heads = Vec::new();
+    for i in 0..14 {
+        let n = rng.below(5);
+        let len = [3, 60, 40_000][rng.below(3) as usize];
+        let path = format!("d{}/f{n}.{}", n % 2, ["md", "png"][rng.below(2) as usize]);
+        src.write(&path, &rng.bytes(len));
+        if i % 5 == 4 {
+            // A file that holds an object's bytes.
+            let ids = src.folder.store.ids().unwrap();
+            let id = ids[rng.below(ids.len() as u64) as usize];
+            src.write("look.png", &src.folder.store.get(&id).unwrap());
+        }
+        src.scan();
+        heads.push(src.folder.head);
+    }
+    let all = &*src.folder.store;
+    let ids = all.ids().unwrap();
+    let copy = |to: &MemStore, id: &Hash| {
+        to.put(&all.get(id).unwrap()).unwrap();
+    };
+    let (mut whole, mut failed) = (0, 0);
+    for _ in 0..120 {
+        let mut pick = |n: usize| rng.below(n as u64) as usize;
+        let root = heads[pick(heads.len())];
+        let (store, staging) = (MemStore::new(), MemStore::new());
+        let have: Vec<Hash> = (0..pick(3)).map(|_| heads[pick(heads.len())]).collect();
+        let needs = |r: &[Hash]| crate::gc::mark(all, &Manifests, r, false).unwrap();
+        needs(&have).iter().for_each(|id| copy(&store, id));
+        for _ in 0..pick(ids.len() / 2) {
+            let to = [&store, &staging][usize::from(pick(4) == 0)];
+            copy(to, &ids[pick(ids.len())]);
+        }
+        let server = MemStore::new();
+        ids.iter().for_each(|id| copy(&server, id));
+        for _ in 0..pick(3) {
+            server.remove(&ids[pick(ids.len())]).unwrap();
+        }
+        let mut lost = needs(&[root]);
+        lost.retain(|id| {
+            [&server, &store, &staging]
+                .iter()
+                .all(|s| !s.has(id).unwrap())
+        });
+        let served = Served {
+            profile: (pick(2) == 0).then(|| Arc::new(Manifests) as Arc<dyn Profile>),
+            ..Served::new(Arc::new(server), move || root)
+        };
+        let s = &mut *connect(served);
+        match fetch(s, &store, &staging, &Manifests, &root, &have) {
+            Ok(_) => {
+                assert!(lost.is_empty());
+                assert!(verify(&store, &root).unwrap().ok());
+                for id in needs(&[root]) {
+                    assert!(store.has(&id).unwrap(), "{id}");
+                }
+                whole += 1;
+            }
+            Err(e) => {
+                assert!(matches!(e, Error::NotFound(_)) && !lost.is_empty(), "{e}");
+                failed += 1;
+            }
+        }
+    }
+    assert!(whole > 30 && failed > 5, "{whole} {failed}");
+}

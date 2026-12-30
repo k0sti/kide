@@ -15,42 +15,53 @@ use std::collections::{HashMap, HashSet};
 /// Checks every version `p` changes: `NotFound` for an object it needs and
 /// the store lacks.
 pub(super) fn closed(folder: &Folder, p: &Plan) -> Result<()> {
+    let known = Known::of(folder);
     let changes = p.changes(&folder.index).into_iter();
-    needs(
-        folder,
-        changes.filter_map(|(path, t)| Some((path, t?.version))),
-    )
+    let versions = changes.filter_map(|(path, t)| Some((t?.version, kind(path))));
+    known.closed(folder, versions.collect())
 }
 
-/// Checks each version, as a version at its path.
-pub(super) fn needs<'a>(
-    folder: &Folder,
-    versions: impl Iterator<Item = (&'a str, Hash)>,
-) -> Result<()> {
-    let store = &*folder.store;
-    let kind = |path: &str| Kind::from(want(path));
-    let mut known: HashMap<Hash, Vec<Kind>> = HashMap::new();
-    for (path, e) in &folder.index.0 {
-        known.entry(e.version).or_default().push(kind(path));
-    }
-    let mut todo: Vec<(Hash, Kind)> = versions.map(|(path, v)| (v, kind(path))).collect();
-    let mut seen = HashSet::new();
-    while let Some((id, kind)) = todo.pop() {
-        let stored = known.get(&id).into_iter().flatten();
-        if stored.copied().any(|k| k.covers(kind)) || !seen.insert((id, kind)) {
-            continue;
+fn kind(path: &str) -> Kind {
+    Kind::from(want(path))
+}
+
+/// The versions `HEAD` names, with how each is wanted.
+pub(super) struct Known(HashMap<Hash, Vec<Kind>>);
+
+impl Known {
+    pub(super) fn of(folder: &Folder) -> Known {
+        let mut known: HashMap<Hash, Vec<Kind>> = HashMap::new();
+        for (path, e) in &folder.index.0 {
+            known.entry(e.version).or_default().push(kind(path));
         }
-        if let Kind::Chunk { len, .. } = kind
-            && kind.is_leaf()
-        {
-            let size = store.size(&id)?; // its bytes were checked when stored
-            if size != len {
-                return invalid(format!("chunk {id} of {size} bytes, not {len}"));
+        Known(known)
+    }
+
+    /// Checks the version `id` as one at `path`.
+    pub(super) fn needs(&self, folder: &Folder, path: &str, id: Hash) -> Result<()> {
+        self.closed(folder, vec![(id, kind(path))])
+    }
+
+    fn closed(&self, folder: &Folder, mut todo: Vec<(Hash, Kind)>) -> Result<()> {
+        let store = &*folder.store;
+        let mut seen = HashSet::new();
+        while let Some((id, kind)) = todo.pop() {
+            let stored = self.0.get(&id).into_iter().flatten();
+            if stored.copied().any(|k| k.covers(kind)) || !seen.insert((id, kind)) {
+                continue;
             }
-            continue;
+            if let Kind::Chunk { len, .. } = kind
+                && kind.is_leaf()
+            {
+                let size = store.size(&id)?; // its bytes were checked when stored
+                if size != len {
+                    return invalid(format!("chunk {id} of {size} bytes, not {len}"));
+                }
+                continue;
+            }
+            let below = children(&Manifests, &id, kind, &store.get(&id)?)?;
+            todo.extend(below.into_iter().map(|c| (c.id, c.kind)));
         }
-        let below = children(&Manifests, &id, kind, &store.get(&id)?)?;
-        todo.extend(below.into_iter().map(|c| (c.id, c.kind)));
+        Ok(())
     }
-    Ok(())
 }

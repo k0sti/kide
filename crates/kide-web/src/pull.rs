@@ -17,7 +17,10 @@ use std::sync::Arc;
 /// certificate and answering a challenge with `key` as `session::connect`
 /// does) into `store`, wanted as `profile` says: first a Fetch of what the
 /// roots in `have`, whose closures are stored, do not reach, then whatever
-/// the push left out. Returns the root.
+/// the push left out. What the store had already is checked, and what it
+/// lacks of that is fetched, as by `kide::fetch::fetch`. The check compares
+/// it with the first root in `have`, best the one most like the server's;
+/// without `have` it reads all of it but content. Returns the root.
 pub async fn pull(
     url: &str,
     cert_hash: Option<&[u8]>,
@@ -108,10 +111,17 @@ async fn pull_from(
             Walk::partial(store, &staging, profile, &root, p.filter).with_fetch(have, p.scope)
         }
     };
-    let walked = walk(&mut s, &mut w).await;
+    let pulled = async {
+        walk(&mut s, &mut w).await?;
+        if !w.check(from.have)? {
+            w = w.again();
+            walk(&mut s, &mut w).await?;
+        }
+        w.commit()
+    }
+    .await;
     s.bye().await;
-    walked?;
-    Ok((root, w.commit()?))
+    Ok((root, pulled?))
 }
 
 /// Sends every request the walk hands out and answers them in order, until

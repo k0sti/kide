@@ -68,8 +68,8 @@ impl From<Want> for Kind {
 }
 
 impl Kind {
-    /// Whether a record wanted as `self` has all it needs as `other`.
-    #[cfg(any(unix, windows))]
+    /// Whether an object stored with all it needs as `self` has all it needs
+    /// as `other`, whatever their referrers say of its size.
     pub(crate) fn covers(self, other: Kind) -> bool {
         match (self, other) {
             (
@@ -80,6 +80,8 @@ impl Kind {
                     ..
                 },
             ) => (c.is_none() || c == content) && (deep || !d),
+            (Kind::Node { data, .. }, Kind::Node { data: d, .. })
+            | (Kind::Chunk { data, .. }, Kind::Chunk { data: d, .. }) => data == d,
             _ => self == other,
         }
     }
