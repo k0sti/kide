@@ -1,8 +1,9 @@
 //! `kide run` (§5.8): scans every `scan_interval`, pulls from every device
-//! every `pull_interval` and collects garbage once a day, on one thread, so
-//! scans, pulls, collections and their writes never overlap; whoever starts
-//! it serves the folder meanwhile, on other threads that only read the
-//! store and the published `HEAD`.
+//! every `pull_interval`, takes incoming snapshots (§5.10) as they come and
+//! collects garbage once a day, on one thread, so scans, pulls, collections
+//! and their writes never overlap; whoever starts it serves the folder
+//! meanwhile, on other threads that only read the store and the published
+//! `HEAD`.
 //!
 //! An `Unavailable` device is retried after a delay that starts at
 //! `pull_interval` and doubles up to 5 minutes, reset by a success; a
@@ -18,6 +19,7 @@ use kide::folder::config::Config;
 use kide::folder::gc::gc;
 use kide::folder::pull::{Pulling, pull};
 use kide::folder::scan::scan;
+use kide::folder::snapshots::poll;
 use kide::hash::Hash;
 use kide::iface::{ChangeSource, Resolver, Transport, Workspace};
 use kide::log;
@@ -153,6 +155,11 @@ pub fn run(folder: &mut Folder, d: Daemon, stop: &AtomicBool) {
                 Err(e) => (d.warn)(&format!("scan: {e}")),
             }
             next_scan = Instant::now() + d.timers.scan;
+        }
+        match poll(folder) {
+            Ok(true) => (d.publish)(folder.head),
+            Ok(false) => {}
+            Err(e) => (d.warn)(&format!("incoming snapshots: {e}")),
         }
         for p in peers.iter_mut().filter(|p| now >= p.next) {
             let with = Pulling {

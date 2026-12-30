@@ -9,7 +9,7 @@ use super::index::{Entry, Index};
 use crate::error::{Error, Result};
 use crate::format::content::write_content;
 use crate::format::manifest::{Kind, PathEntry};
-use crate::format::path::{check_path, conflict_path, is_dir_path};
+use crate::format::path::{check_path, conflict_path, is_dir_path, snapshot_id};
 use crate::format::record::Record;
 use crate::hash::Hash;
 use crate::iface::{ConflictCopy, ObjectStore, Outcome, Resolver, Side};
@@ -110,10 +110,11 @@ fn targets(index: &Index) -> BTreeMap<String, Target> {
 }
 
 /// What a device holds among `live` paths, each with whether it is already
-/// on disk (§5.3); reports them and any on-disk collisions.
+/// on disk (§5.3); reports them, but for snapshots, and any on-disk
+/// collisions.
 pub fn holds<'a>(live: impl Iterator<Item = (&'a str, bool)>, p: &Platform) -> BTreeSet<String> {
     let (held, mismatch) = held(live, p);
-    for path in &held {
+    for path in held.iter().filter(|p| snapshot_id(p).is_none()) {
         report(Why::Held, path, "this device cannot represent it on disk");
     }
     for path in &mismatch {

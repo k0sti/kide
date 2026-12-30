@@ -5,6 +5,7 @@ use crate::iface::Spaces;
 use crate::store::KideSpaces;
 use crate::types::{ACCESS_DIR, Actor, DEVICES_DIR, SpaceId};
 use kide::auth::PeerKey;
+use kide::format::path::SNAPSHOTS;
 use kide::protocol::{Admission, ReadRule};
 use kide::transport::{KeysAt, fips};
 use std::net::IpAddr;
@@ -57,8 +58,10 @@ pub fn spaces_fips_keys(
 
 /// Builds a Kide `ReadRule` from any `Spaces` backend.
 /// - Unauthorized callers read nothing.
-/// - `Public` callers (when `public_read == true`) never read who has access
-///   (`.kide-space/access/`) or people's devices (`.kide-space/devices/`).
+/// - Who reads only because the Space is public, with a key or without,
+///   never reads who has access
+///   (`.kide-space/access/`) or people's devices (`.kide-space/devices/`),
+///   nor tree snapshots, which may hold both.
 /// - Authorized peers read content files and `.kide-space/` metadata.
 pub fn spaces_read_rule(
     spaces: Arc<dyn Spaces>,
@@ -83,6 +86,8 @@ pub fn spaces_read_rule(
             let rest = path.strip_prefix(dir);
             rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))
         };
-        !matches!(actor, Actor::Public) || !(within(ACCESS_DIR) || within(DEVICES_DIR))
+        // A tree snapshot may hold any file of the folder, those two too.
+        let snapshot = path.starts_with(SNAPSHOTS);
+        !acc.via_public || !(within(ACCESS_DIR) || within(DEVICES_DIR) || snapshot)
     })
 }

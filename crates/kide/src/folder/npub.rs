@@ -2,6 +2,7 @@
 //! with the prefix `npub`. Written by hand: only this one use.
 
 use crate::error::{Result, invalid};
+use crate::hash::Hash;
 use std::fmt;
 
 const CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
@@ -33,6 +34,14 @@ fn hrp_expanded() -> impl Iterator<Item = u8> {
 }
 
 impl Key {
+    /// A key as npub or as 64 hexadecimal digits.
+    pub fn parse(s: &str) -> Result<Key> {
+        match s.len() == 64 {
+            true => Ok(Key(Hash::from_hex(s)?.0)),
+            false => Key::from_npub(s),
+        }
+    }
+
     pub fn from_npub(s: &str) -> Result<Key> {
         let bad = || invalid(format!("not an npub key: {s:?}"));
         let lower = s.to_ascii_lowercase();

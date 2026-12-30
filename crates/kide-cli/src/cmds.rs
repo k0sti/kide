@@ -2,6 +2,7 @@
 //! and the daemon.
 
 use crate::args::{Args, Out, failed, hash_arg, usage};
+use crate::snapcmds;
 use kide::change::Rescan;
 use kide::folder::Folder;
 use kide::folder::config::{Config, Mode};
@@ -10,6 +11,7 @@ use kide::folder::net;
 use kide::folder::npub::Key;
 use kide::folder::pull::Pulling;
 use kide::format::manifest::Kind;
+use kide::format::path::snapshot_id;
 use kide::hash::Hash;
 use kide::history::{Event, graph, history};
 use kide::iface::Resolver;
@@ -230,6 +232,7 @@ pub fn ls(a: &Args) -> Out<()> {
             Some(Kind::Executable) => "exec",
             Some(Kind::Symlink) => "link",
             Some(Kind::Directory) => "dir",
+            Some(Kind::Snapshot) => "snapshot",
         };
         println!("{kind} {} {} {} {}", e.size, e.mtime, e.version, e.path);
         if kind != "deleted" {
@@ -237,7 +240,8 @@ pub fn ls(a: &Args) -> Out<()> {
         }
     }
     let on_disk = |p: &str| folder.index.0.get(p).is_some_and(|e| e.disk.is_some());
-    let live = live.iter().map(|p| (p.as_str(), on_disk(p)));
+    let files = live.iter().filter(|p| snapshot_id(p).is_none());
+    let live = files.map(|p| (p.as_str(), on_disk(p)));
     let (held, mismatch) = held(live, &Platform::current());
     for p in held {
         println!("held {p}");
@@ -347,8 +351,11 @@ pub fn verify(a: &Args) -> Out<()> {
 }
 
 pub fn checkout(a: &Args) -> Out<()> {
-    a.expect(2..=2, &[])?;
+    a.expect(2..=2, &["by", "json"])?;
     let folder = Folder::open_read_only(&a.dir())?;
+    if snapcmds::checkout(a, &folder)? {
+        return Ok(());
+    }
     let root = match a.pos[0].as_str() {
         "HEAD" => folder.head,
         hex => hash_arg(hex)?,

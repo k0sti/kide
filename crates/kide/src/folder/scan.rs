@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 use crate::format::content::ContentWriter;
 use crate::format::manifest::{Kind, LiveKind, build_manifest, validate};
 use crate::format::node::Root;
+use crate::format::path::snapshot_id;
 use crate::format::record::Record;
 use crate::hash::Hash;
 use crate::iface::{ChangeSource, ObjectStore, Workspace};
@@ -41,7 +42,7 @@ pub struct ScanReport {
 pub fn synced_mtime(kind: Kind, mtime: i64) -> i64 {
     match kind {
         Kind::Regular | Kind::Executable => mtime,
-        Kind::Symlink | Kind::Directory => 0,
+        Kind::Symlink | Kind::Directory | Kind::Snapshot => 0,
     }
 }
 
@@ -104,7 +105,8 @@ pub fn scan(
         folder.index.0.insert(path, e);
     }
     let mut held = holds(live(&folder.index), platform);
-    r.held = held.iter().cloned().collect();
+    let names = held.iter().filter(|p| snapshot_id(p).is_none());
+    r.held = names.cloned().collect();
     held.extend(ignored(folder));
     let unheld = |(p, e): (&String, &Entry)| e.is_live() && e.disk.is_none() && !held.contains(p);
     if folder.index.0.iter().any(unheld) {

@@ -8,6 +8,8 @@ pub mod manifest;
 pub mod node;
 pub mod path;
 pub mod record;
+pub mod snapshot;
+pub mod tree;
 
 use crate::error::Result;
 use crate::hash::{Hash, h};
@@ -15,7 +17,7 @@ use std::sync::OnceLock;
 
 /// The folder format (§5.4): the objects and the folder profile's rules.
 /// Every folder records it, and Hello says it (§4.2).
-pub const FORMAT: u16 = 8;
+pub const FORMAT: u16 = 9;
 
 /// The single tunable (§2.1, A6).
 pub const K: u32 = 10;

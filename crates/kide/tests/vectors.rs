@@ -7,7 +7,10 @@ use kide::format::content::write_content;
 use kide::format::gear;
 use kide::format::manifest::{Kind, PathEntry, build_manifest};
 use kide::format::node::{Node, Root};
+use kide::format::path::snapshot_path;
 use kide::format::record::Record;
+use kide::format::snapshot::{Credit, Snapshot};
+use kide::format::tree::{TreeEntry, build_tree};
 use std::collections::HashMap;
 
 type Objects = HashMap<Hash, Vec<u8>>;
@@ -149,8 +152,8 @@ fn version_records() {
     assert_eq!(records().map(|h| h.to_hex()), want.map(String::from));
 }
 
-#[test]
-fn manifest_root() {
+/// The entries of the §8 manifest.
+fn files() -> [PathEntry; 3] {
     let [v1, _, _, _, vb, vd] = records();
     let entry = |path: &str, version, size, mtime| PathEntry {
         path: path.into(),
@@ -158,12 +161,16 @@ fn manifest_root() {
         size,
         mtime,
     };
-    let entries = [
+    [
         entry("a.txt", v1, 6, 1_761_134_400_000_000_000),
         entry("b/c.bin", vb, 262_144, 1_761_138_000_123_456_789),
         entry("d/", vd, 0, 0),
-    ];
-    let r = build_manifest(&entries, &mut |_, _| Ok(())).unwrap();
+    ]
+}
+
+#[test]
+fn manifest_root() {
+    let r = build_manifest(&files(), &mut |_, _| Ok(())).unwrap();
     let want = "03dc07e212974fda5660c8be5b9971359fd06293fa8ba70a18e1df4ad7970623";
     assert_eq!((r.id.to_hex().as_str(), r.level), (want, 1));
 }
@@ -195,5 +202,96 @@ fn explicit_operation_records() {
     assert_eq!(
         moved.id().unwrap().to_hex(),
         "c0f2fc48c7eb41f20723f3c9eab07cdf95a0c062b54d27e4bfaa88a10cea5bfc"
+    );
+}
+
+/// The §8 tree, s1 and s2.
+fn snapshots() -> (Root, Snapshot, Snapshot) {
+    let root = |data: &[u8]| store(data, &mut Objects::new()).id;
+    let entry = |path: &str, kind, data: &[u8]| TreeEntry {
+        path: path.into(),
+        kind,
+        root: root(data),
+        size: data.len() as u64,
+    };
+    let entries = [
+        entry("a.txt", Kind::Regular, b"hello\n"),
+        entry("b/c.bin", Kind::Executable, &input_b()),
+        entry("d/", Kind::Directory, b""),
+    ];
+    let tree = build_tree(&entries, &mut |_, _| Ok(())).unwrap();
+    let s1 = Snapshot {
+        tree: tree.id,
+        parents: vec![],
+        name: None,
+        time: 1_761_134_400,
+        message: "First\n".into(),
+        credits: vec![],
+        signed: None,
+    };
+    let s2 = Snapshot {
+        parents: vec![s1.id().unwrap()],
+        name: Some("main".into()),
+        time: 1_761_138_000,
+        message: "Say \"hi\"\n\tä\\".into(),
+        ..s1.clone()
+    };
+    (tree, s1, s2)
+}
+
+#[test]
+fn snapshots_and_their_tree() {
+    let (tree, s1, mut s2) = snapshots();
+    assert_eq!(
+        (tree.id.to_hex().as_str(), tree.level),
+        (
+            "d63ea13488cc729c62768b2bc8334bc46df63d9fb12cc6cf13c02d3646befa63",
+            1
+        )
+    );
+    assert_eq!(
+        s1.id().unwrap().to_hex(),
+        "1946aa81a8739542e066f20c5710abf85373efcc7c4e7006d7c1f148ed08ac65"
+    );
+    assert_eq!(
+        s2.id().unwrap().to_hex(),
+        "fc4a6d8ae07010387911173af19f12d73fb39c6a90df140edcad266383e810a0"
+    );
+    let lengths = [&s1, &s2].map(|s| s.encode().unwrap().len());
+    assert_eq!(lengths, [66, 109]);
+    s2.credits.push(Credit {
+        key: [0xcd; 32],
+        role: "author".into(),
+    });
+    assert_eq!(
+        s2.event_id(&[0xab; 32]).to_hex(),
+        "d4187082ccb91b4a98af23ba0989d0a6b3a2c781bd188b9d54dab745b2dc980e"
+    );
+}
+
+#[test]
+fn a_manifest_with_a_snapshot() {
+    let bytes = snapshots().1.encode().unwrap();
+    let version = Record {
+        change: Vec::new(),
+        parents: vec![],
+        root: store(&bytes, &mut Objects::new()).id,
+        state: Kind::Snapshot.state(),
+    };
+    let mut entries = files().to_vec();
+    entries.push(PathEntry {
+        path: snapshot_path(&snapshots().1.id().unwrap()),
+        version: version.id().unwrap(),
+        size: bytes.len() as u64,
+        mtime: 0,
+    });
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    let r = build_manifest(&entries, &mut |_, _| Ok(())).unwrap();
+    assert_eq!(
+        (r.id.to_hex().as_str(), r.level),
+        (
+            "a693dbbe95fe7eddf49b56036a6edb921e3dd782cad9889645a866da171f7f44",
+            1
+        )
     );
 }

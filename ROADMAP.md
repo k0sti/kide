@@ -4,7 +4,7 @@
 
 Kide owns low-level mechanisms and architectural patterns with one clear correct behavior. Applications own features and policies with several reasonable implementations. Reuse alone is not a reason to expand the core.
 
-Kide is pre-release: folder format 8, protocol 8, no stable API or crates.io release. This roadmap gives priorities and completion criteria, not release dates.
+Kide is pre-release: folder format 9, protocol 8, no stable API or crates.io release. This roadmap gives priorities and completion criteria, not release dates.
 
 ## Milestones, in order
 

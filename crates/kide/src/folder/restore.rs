@@ -5,7 +5,7 @@ use super::{
     plan::{Plan, Target},
 };
 use crate::error::{Result, invalid};
-use crate::format::{change::Change, manifest::Kind, record::Record};
+use crate::format::{change::Change, manifest::Kind, path::snapshot_id, record::Record};
 use crate::hash::Hash;
 use crate::iface::Workspace;
 use crate::load::{self, ContentReader};
@@ -31,8 +31,14 @@ pub fn restore_tree(
     super::moves::scanned(folder, ws)?;
     let entries = load::validate_manifest(&*folder.store, earlier)?;
     let old: BTreeMap<_, _> = entries.into_iter().map(|e| (e.path.clone(), e)).collect();
-    let mut target = Plan::keep(&folder.index, Default::default());
+    let live = folder.index.0.iter().filter(|(_, e)| e.is_live());
+    let snapshots = live
+        .filter(|(p, _)| snapshot_id(p).is_some())
+        .map(|(p, _)| p.clone())
+        .collect();
+    let mut target = Plan::keep(&folder.index, snapshots);
     let mut paths: Vec<_> = old.keys().chain(folder.index.0.keys()).cloned().collect();
+    paths.retain(|p| snapshot_id(p).is_none()); // no edit of the files undoes one
     paths.sort();
     paths.dedup();
     let metadata = Change::Restore(*earlier).encode()?;
@@ -98,7 +104,7 @@ pub fn restore_tree(
         target
             .target
             .iter()
-            .filter(|(_, t)| t.kind.is_some())
+            .filter(|(p, t)| t.kind.is_some() && snapshot_id(p).is_none())
             .map(|(p, _)| (p.as_str(), false)),
         &crate::names::Platform::current(),
     );

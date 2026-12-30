@@ -42,6 +42,7 @@ pub fn gc(folder: &Folder, now: u64) -> Result<GcReport> {
     }
     super::feed::fault::at("gc-collect")?;
     let c = collect(&*folder.store, &Manifests, &keep, false)?;
+    super::snapshots::prune(folder);
     let staging = folder.staging()?;
     let unstaged = staging.ids()?.len();
     staging.clear()?;

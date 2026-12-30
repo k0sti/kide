@@ -2,6 +2,7 @@
 //! this enters an object, so it may follow any Unicode version; whether a
 //! manifest is valid never depends on it (`format::path` decides that).
 
+use crate::format::path::snapshot_id;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use unicode_normalization::{UnicodeNormalization, is_nfc};
@@ -136,7 +137,8 @@ impl Shown {
 }
 
 /// The live paths a device holds instead of writing (§5.3), from every live
-/// path and whether it is already on disk: every name the platform forbids,
+/// path and whether it is already on disk: every snapshot (§5.10), every
+/// name the platform forbids,
 /// and, where names with equal keys are conflated, every path that collides
 /// with one already shown. The paths on disk are shown first, then the
 /// others, each in byte order. Forbidden paths take no part in collisions:
@@ -153,7 +155,7 @@ pub fn held<'a>(
         (BTreeSet::new(), BTreeSet::new(), Shown::default());
     for (path, on_disk) in live {
         let parts: Vec<&str> = path.strip_suffix('/').unwrap_or(path).split('/').collect();
-        if p.forbids(path) {
+        if p.forbids(path) || snapshot_id(path).is_some() {
             held_out.insert(path.to_string());
         } else if p.conflates && shown.collides(&parts) && on_disk {
             // Both this entry and the one it collides with are on disk: the file

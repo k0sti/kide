@@ -42,6 +42,11 @@ impl Secret {
         self.sign(&message(SERVER, name, challenge)?)
     }
 
+    /// The signature over a Nostr event's id, as of a snapshot (§5.10).
+    pub fn sign_id(&self, id: &Hash) -> Result<[u8; 64]> {
+        self.sign(id)
+    }
+
     fn sign(&self, d: &Hash) -> Result<[u8; 64]> {
         // Zero auxiliary randomness is allowed by BIP-340: the nonce still
         // depends on the secret key and the message.

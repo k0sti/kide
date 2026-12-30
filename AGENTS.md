@@ -5,7 +5,7 @@ Content-defined hash trees, synchronised between devices. `crates/kide/` is the 
 ## Sources of truth
 
 - `crates/kide/SPEC.md` describes the format and protocol the code implements; § numbers refer to it. Spec text and code change together, in the same commit.
-- `crates/kide/reference/kide_ref.py` is an independent Python implementation of the format only (§2, §3.1, §5.1 to §5.3); it generates the §8 test vectors.
+- `crates/kide/reference/kide_ref.py` is an independent Python implementation of the format only (§2, §3.1, §5.1 to §5.3, §5.10); it generates the §8 test vectors.
 - Design documents live in Kota at `shared/kota-development/Kide/`, accessed with Kota's tools. Do not add design documents, drafts or plans to this repository. Keep the implemented specification, user documentation and contribution/workflow instructions here.
 
 ## Architecture rules

@@ -2,7 +2,9 @@
 
 use crate::error::Result;
 use crate::format::manifest::decode_chunk;
-use crate::format::path::may_be_text;
+use crate::format::path::{may_be_text, snapshot_id};
+use crate::format::snapshot::Snapshot;
+use crate::format::tree;
 use crate::hash::Hash;
 use crate::iface::ObjectStore;
 use crate::iface::{Content, Link, Profile, Want};
@@ -11,7 +13,8 @@ use std::sync::Arc;
 
 /// A manifest root is content whose chunks are manifest chunks (§5.1); every
 /// version record they name is wanted with its content (§5.7), reached by
-/// its path, and a note's with its whole history's content (§5.6).
+/// its path, and a note's with its whole history's content (§5.6). A
+/// snapshot's content links to its tree, and the tree to its files' (§5.10).
 pub struct Manifests;
 
 impl Profile for Manifests {
@@ -20,11 +23,28 @@ impl Profile for Manifests {
     }
 
     fn children(&self, bytes: &[u8]) -> Result<Vec<Link>> {
+        let link = |id, want| Link {
+            id,
+            want,
+            label: None,
+        };
+        match bytes {
+            [0, 0, ..] => {
+                let tree = Snapshot::decode(bytes)?.tree;
+                return Ok(vec![link(tree, Want::Objects)]);
+            }
+            [0, ..] => {
+                let files = tree::decode_chunk(bytes)?.into_iter();
+                return Ok(files.map(|e| link(e.root, Want::Content)).collect());
+            }
+            _ => {}
+        }
         let entries = decode_chunk(bytes)?.into_iter();
         Ok(entries
             .map(|e| Link {
                 id: e.version,
                 want: Want::Record(match may_be_text(&e.path) {
+                    _ if snapshot_id(&e.path).is_some() => Content::Objects,
                     true => Content::Full,
                     false => Content::Bytes,
                 }),

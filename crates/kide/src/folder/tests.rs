@@ -109,9 +109,9 @@ fn a_folder_of_another_format_is_incompatible() {
     Folder::init(tmp.path()).unwrap();
     let format = tmp.path().join(".kide/format");
     assert_eq!(fs::read_to_string(&format).unwrap(), format!("{FORMAT}\n"));
-    fs::write(&format, "9\n").unwrap();
+    fs::write(&format, "8\n").unwrap();
     let r = Folder::open(tmp.path());
-    assert!(matches!(r, Err(Error::Incompatible(m)) if m.contains("format 9")));
+    assert!(matches!(r, Err(Error::Incompatible(m)) if m.contains("format 8")));
     fs::remove_file(&format).unwrap();
     assert!(matches!(
         Folder::open_read_only(tmp.path()),

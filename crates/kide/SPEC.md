@@ -1,6 +1,6 @@
-# Kide — Specification, folder format 8, protocol 8
+# Kide — Specification, folder format 9, protocol 8
 
-Kide stores folders as content-defined hash trees and synchronises them between one user's own devices. This document is normative for v2 of the implementation, which implements **folder format 8** and **protocol 8**. The two are numbered apart since protocol 8: the **folder format** covers the objects (§2, §3) and the folder profile's rules (§5), and each folder records it (§5.4); the **protocol** covers the messages (§4.2), and Hello negotiates it. Until version 7 one number named both: the v1 prototype implements version 2; version 3 was an earlier draft of this one with W = 256, version 4 had no challenge in Hello, version 5 had no Fetch, and version 6 had no live sessions; format 8 adds explicit operation metadata to version records. Section numbers (§) refer to this document.
+Kide stores folders as content-defined hash trees and synchronises them between one user's own devices. This document is normative for v2 of the implementation, which implements **folder format 9** and **protocol 8**. The two are numbered apart since protocol 8: the **folder format** covers the objects (§2, §3) and the folder profile's rules (§5), and each folder records it (§5.4); the **protocol** covers the messages (§4.2), and Hello negotiates it. Until version 7 one number named both: the v1 prototype implements version 2; version 3 was an earlier draft of this one with W = 256, version 4 had no challenge in Hello, version 5 had no Fetch, and version 6 had no live sessions; format 8 adds explicit operation metadata to version records; format 9 adds snapshots (§5.10). Section numbers (§) refer to this document.
 
 **Changing them.** A change to the objects or to a rule devices must apply alike (deciding a pull, §5.6) is a new folder format: devices that do not know a folder's format refuse that folder, with `Incompatible`, and keep syncing the others. A change to the messages is a new protocol version, or an optional **feature**: an implementation may speak a range of protocol versions, so devices upgrade one at a time. Within one folder format and one protocol version there is no backward compatibility. One rule changed with protocol 8 although the folder format did not: the text merge (§5.6) applies to prose only, where version 7 merged every path that may hold text. Devices of protocols 7 and 8 never sync with one another, so they never decide one frontier differently.
 
@@ -212,7 +212,7 @@ The frontier is symmetric in L and R, and the merge depends only on the frontier
 
 The server answers a Get with one Object or Missing per id, in request order, then End; a GetChildren with one Children or Missing per node, in request order, then End. It sends Children only if it holds the object, the object is a valid level-1 node, and it holds all its chunks; otherwise, including for an id that is not a level-1 node, it sends Missing. It answers a Fetch with any number of Objects, then End (§4.3); a server that knows no profile for its root sends End alone. The client splits a Children payload by the `bytes` of the node, which it holds, and checks every chunk; a wrong total or one mismatch makes the whole answer for that node `Corrupt`. Without read rights, a server serves any object in its store.
 
-**Versions.** Hello's layout is fixed from protocol 8 on. `low` and `high` are the lowest and highest protocol versions the sender speaks; a session uses the highest version both speak. `features` are optional capabilities within a version, little-endian: a session uses those both sides set, and a side ignores bits it does not know; none is defined yet. `format` is the folder format of the sender's root (§5.4; 8 for every root this document describes). The client fails with `Incompatible`, and sends Bye, if the two sides share no protocol version or their formats differ; the message says which side is older. A Hello of 65 bytes is that of protocol 7 and earlier (`protocol: u8`, `root`, `challenge`): it is read as `low` = `high` = `protocol`, no features and format 0, so a client of protocol 8 refuses such a server with a message instead of a malformed frame. The server answers Hello whatever the client's versions are; the client decides. A daemon or application that gets `Incompatible` does not retry as for `Unavailable`: nothing changes until one side is updated (§5.8).
+**Versions.** Hello's layout is fixed from protocol 8 on. `low` and `high` are the lowest and highest protocol versions the sender speaks; a session uses the highest version both speak. `features` are optional capabilities within a version, little-endian: a session uses those both sides set, and a side ignores bits it does not know; none is defined yet. `format` is the folder format of the sender's root (§5.4; 9 for every root this document describes). The client fails with `Incompatible`, and sends Bye, if the two sides share no protocol version or their formats differ; the message says which side is older. A Hello of 65 bytes is that of protocol 7 and earlier (`protocol: u8`, `root`, `challenge`): it is read as `low` = `high` = `protocol`, no features and format 0, so a client of protocol 8 refuses such a server with a message instead of a malformed frame. The server answers Hello whatever the client's versions are; the client decides. A daemon or application that gets `Incompatible` does not retry as for `Unavailable`: nothing changes until one side is updated (§5.8).
 
 **Live sessions.** A session is a pull or a live session; its first message after Hello (and Auth) decides: a request makes it a pull, LiveOpen or Ping a live session, and a message of the other kind later is `Protocol`. A live session carries named streams of an application's bytes in both directions at once; Kide interprets neither a stream's `version` nor its updates, and its name is a path (§4.1). The client opens a stream with LiveOpen and its version; the server accepts it with LiveOpen and its own version, or refuses it with LiveClose. With read rights, the server refuses a name the peer may not read as a path (read rights, above) before the application sees it; what an update means, and whether to accept it, is the application's. Once a stream is open, either side sends LiveUpdates on it, delivered in order, and either side closes it with LiveClose, which the other answers with LiveClose unless it has sent one itself; a side that has sent LiveClose drops the updates that arrive before the answer. Opening a stream that is not closed, updating or closing one that is not open, and closing one before the server answered its open, are `Protocol`. Ping carries nothing and asks for nothing: a side that has sent nothing for 10 seconds sends it, so the read limit ends only a session whose peer is gone. Each side, on opening, sends the updates the other lacks by its version, and afterwards each forwards its changes as they happen. Sending never waits: each side queues at most 4 MiB of frames it has not yet written, and a send that would queue more ends the session with `Unavailable`. The client then opens a new session and reopens its streams at its versions, and the catch-up replaces what was lost; nothing is dropped silently. A side that cannot keep up with what it receives stops reading, so its peer's queue fills. The client ends a live session with Bye once what it queued is sent, and drops what the server had sent before reading it; either side may end it by closing the connection.
 
@@ -289,6 +289,7 @@ entry = path: UTF-8 bytes | 0x00 | version: [u8; 32] | size: u64 | mtime: i64
 - A **symbolic link** has the id of its current version record, the length of its target, and `mtime` 0: a link's own modification time is not synchronised.
 - A **deleted file** keeps its entry: `version` is its tombstone record, `size` and `mtime` are 0.
 - An **empty directory** has a path ending in `/`, a version record whose root is the root of empty content and whose state is the directory kind (§5.2), and `size` and `mtime` 0. A directory that holds anything, even only names that scanning skips (§5.5), has no entry of its own; such a directory is neither listed nor synchronised. When an empty directory gains content or is removed, its entry becomes a tombstone.
+- A **snapshot** has the path `.kide/snapshots/` and its id (§5.10), the only path below a reserved name; its version record's root is the content root of its bytes and its state the snapshot kind (§5.2); `mtime` is 0.
 - Paths are unique. Byte order makes every directory's entries contiguous.
 
 **Manifest content.** The manifest is stored as content (§2.2, §2.3) with one change to cutting: when the rule of §2.2 decides a cut after byte i, the cut is placed at the end of the entry that holds byte i, `start` is set there, and the search for the next cut continues from there. The window hash covers every byte, so it needs no adjustment.
@@ -313,13 +314,13 @@ fn manifest_cut_points(data: &[u8], entry_ends: &[usize]) -> Vec<usize> {
 
 Every manifest chunk therefore begins and ends at an entry boundary and decodes on its own. An entry is at most 4,145 bytes, so a manifest chunk is at most `max` + 4,144 bytes. Below a manifest root, every chunk is a manifest chunk (A8).
 
-**Validation.** Of each manifest chunk: its entries decode completely, and their paths are valid (§5.3) and strictly ascending. Of a whole manifest, before its root is written: paths are strictly ascending across chunks; tombstone and directory entries have `size` and `mtime` 0, and symbolic-link entries have `mtime` 0; a live entry's path ends in `/` exactly when its record's state is the directory kind; a live entry's `size` equals the length of its record's content; and no live entry's path begins with `p/`, where `p` is the path of a live file (`a` with `a/x` or `a/`), or with the path of a live empty directory other than its own (`d/` with `d/x`). This needs every record named by an entry, and the root node of every live record, in the store; a missing one fails with `NotFound`.
+**Validation.** Of each manifest chunk: its entries decode completely, and their paths are valid (§5.3) or a snapshot's, and strictly ascending. Of a whole manifest, before its root is written: paths are strictly ascending across chunks; tombstone and directory entries have `size` and `mtime` 0, and symbolic-link and snapshot entries have `mtime` 0; a live entry has a snapshot's path exactly when its record's state is the snapshot kind; a live entry's path ends in `/` exactly when its record's state is the directory kind; a live entry's `size` equals the length of its record's content; and no live entry's path begins with `p/`, where `p` is the path of a live file (`a` with `a/x` or `a/`), or with the path of a live empty directory other than its own (`d/` with `d/x`). This needs every record named by an entry, and the root node of every live record, in the store; a missing one fails with `NotFound`.
 
 **Root.** The folder's root is the content root of its manifest. An empty folder has the root of empty content. There is no history of manifests; a device may keep earlier roots as additional garbage-collection roots (§5.7).
 
 ### 5.2 Version state
 
-The `state` of a live record is one byte: `0` regular file, `1` executable regular file, `2` symbolic link, `3` directory. A symbolic link's content is its target, as bytes. A directory's content is empty. Nothing else about a file is synchronised: no owner, group, other permission bits, access or change times, extended attributes or access-control lists.
+The `state` of a live record is one byte: `0` regular file, `1` executable regular file, `2` symbolic link, `3` directory, `4` snapshot (§5.10). A symbolic link's content is its target, as bytes. A directory's content is empty. Nothing else about a file is synchronised: no owner, group, other permission bits, access or change times, extended attributes or access-control lists.
 
 **Explicit operations (format 8).** A folder record with non-empty `change`
 has exactly one parent. The folder profile's non-empty `change` is:
@@ -375,11 +376,12 @@ are outside this API.
 
 ### 5.3 Names
 
-- A path component is valid UTF-8, 1 to 255 bytes, without `/` or the zero byte, and not `.` or `..`. Case is preserved; components are compared by bytes. Reserved, and therefore invalid: a top-level component equal to `.kide`, and any component ending in `.kide-tmp`, both in any ASCII case.
+- A path component is valid UTF-8, 1 to 255 bytes, without `/` or the zero byte, and not `.` or `..`. Case is preserved; components are compared by bytes. Reserved, and therefore invalid: a top-level component equal to `.kide`, and any component ending in `.kide-tmp`, both in any ASCII case. Only a snapshot's manifest entry lies below `.kide` (§5.10).
 - Names are in Unicode Normalization Form C: scanning produces it (below). Decoders do not check it, so whether a manifest is valid never depends on an implementation's Unicode version.
 - **Scanning** converts every name to NFC. Where the file system distinguishes normalisation forms, the file is renamed on disk to its NFC name; if that name is taken, or the folder is a send folder (§5.8), the file is skipped and reported. Names that are not valid UTF-8, or otherwise invalid, are skipped and reported.
 - The **platform key** of a component c is NFC(simple case folding(NFC(c))), with trailing dots and spaces removed. Two live entries **collide** when, at the first component in which their paths differ by bytes, the two components have equal keys (the trailing `/` of a directory entry is ignored): `a` collides with `A`, with `A/x` and with `A/`; `a/x` and `a/y` do not. The format allows collisions. The platform key decides only what a device holds and never enters an object, so devices may use different Unicode versions for it.
 - A device **holds** an entry it cannot represent on disk. On a file system that conflates keys, it first shows the live entries already on disk; two of those can collide only if the file system does not in fact conflate keys, and then both stay shown and the mismatch is reported. It then goes through the other live entries in byte order of their paths, holding every entry that collides with one it shows. Which entries a device holds is local and never enters an object. It also holds every entry whose name the platform forbids; such entries take no part in collisions. On Windows, the forbidden names are those with the characters `< > : " \ | ? *` and bytes 0x01 to 0x1F, the stems CON, PRN, AUX, NUL, COM1 to COM9 and LPT1 to LPT9 with any extension, names ending in a dot or space, and paths longer than the platform limit. A held entry stays in the manifest, is reported, and its absence on disk is never read as a deletion. When an entry stops being held, after a scan or a pull, it is written to disk (§5.6, applying step 3) before it is next checked against the disk.
+- Every device holds every snapshot (§5.10), without reporting it: a snapshot is never a file.
 - **Reporting.** Skipped names and held entries are reported the same way: on standard error once per path while the program runs, whether or not logging is enabled, and in any status output. A device never renames a file to resolve a collision.
 
 ### 5.4 Local state
@@ -387,7 +389,7 @@ are outside this API.
 ```
 <dir>/.kide/
   config       configuration (§5.8)
-  format       the folder format, in decimal: 8
+  format       the folder format, in decimal: 9
   HEAD         hex of the current root
   feed         the change feed, if enabled: its epoch and the published roots in order (§5.9)
   index        stat cache: path → version, size, mtime, inode, synchronised mtime, checked time
@@ -397,6 +399,7 @@ are outside this API.
   confirm      hex of the root at which the deletions a guarded scan refused are confirmed (§5.5)
   objects/     the object store; objects/damaged marks a store that dropped a corrupt object (§4.1)
   staging/     objects of an unfinished pull
+  incoming/    snapshots being taken into the folder, one directory for each request (§5.10)
   trash/<unix-time>/…   files removed or replaced by sync
 ```
 
@@ -503,7 +506,7 @@ Each result depends only on the two entries, so devices converge in any topology
 
 ### 5.7 Garbage collection
 
-The roots are `HEAD` and the roots in `.kide/roots`, each wanted as content whose chunks are manifest chunks, the profile's own objects. A manifest chunk links to the version record of each entry, wanted with content and labelled with the entry's path; one at a path that may hold text (§5.6) is wanted with its whole history's content. A root therefore needs its manifest content, every version record named in it with that record's content closure, every live leaf of a merge record, the content of every version at every path that may hold text, and all history. `kide gc` keeps those, removes every other object, clears `staging/`, deletes trash entries older than `trash_days` and retained roots older than `keep_days`, and syncs the store.
+The roots are `HEAD` and the roots in `.kide/roots`, each wanted as content whose chunks are manifest chunks, the profile's own objects. A manifest chunk links to the version record of each entry, wanted with content and labelled with the entry's path; one at a path that may hold text (§5.6) is wanted with its whole history's content. A snapshot's record is wanted with its content, a snapshot; that links to its tree, whose chunks link to the content of every file in it. It does not link to its parents: they are entries of their own. A root therefore needs its manifest content, every version record named in it with that record's content closure, every live leaf of a merge record, the trees of its snapshots with all their files, the content of every version at every path that may hold text, and all history. `kide gc` keeps those, removes every other object, clears `staging/`, deletes trash entries older than `trash_days` and retained roots older than `keep_days`, and syncs the store.
 
 ### 5.8 Configuration and daemon
 
@@ -520,6 +523,7 @@ scan_interval = 10          # seconds
 pull_interval = 10          # seconds
 trash_days    = 30
 keep_days     = 30
+trust         = <label> npub1… # or the key in hex; a snapshot label counts only on what this key signed (§5.10); repeatable
 guard         = on          # on (default), or off: scans record a lost or mostly deleted folder (§5.5)
 ```
 
@@ -569,6 +573,59 @@ The change feed lets a follower replay a folder's publications, read-only, from 
 
 **Notices.** A subscription holds at most 128 hints of new sequence numbers; one that is full is cut off, and its follower is told to replay from its durable cursor. Subscribing before replaying misses nothing. Notices are hints, never the log.
 
+### 5.10 Snapshots
+
+A **snapshot** states that one whole tree is meant, which snapshots it follows, and why. Versions (§3) record what happened to each file; snapshots are what people and programs name, compare, merge and accept. They are immutable, belong to the folder and are synchronised with it like files, under the same rights.
+
+**Tree.** The files a snapshot means, sorted by path in byte order:
+
+```
+entry = 0x00 | path: UTF-8 bytes | 0x00 | kind: u8 | content root: [u8; 32] | size: u64
+```
+
+`kind` is 0 to 3 as in §5.2. An empty directory has a path ending in `/`, the root of empty content and `size` 0. Paths are valid (§5.3), unique and strictly ascending, and nothing lies below a file, a link or an empty directory, as in §5.1. The tree is stored like a manifest, cut only where entries end (§5.1). It has no history and no times, so equal files have equal trees whoever records them.
+
+**Snapshot.** One object of at most 8,192 bytes:
+
+```
+snapshot = 0x00 0x00 "kide-snapshot" | tree: [u8; 32] | parents: u8, then [u8; 32] each | time: u64
+         | label: u8 length, then text | message: u16 length, then UTF-8
+         | credits: u8, then each: key [u8; 32] | role: u8 length, then text
+         | nothing, or signer: [u8; 32] | signature: [u8; 64]
+```
+
+- Its **id** is the SHA-256 of these bytes.
+- **Parents** are the ids of at most 16 different snapshots it follows, in order: the line it continues first, then what was merged into it. A parent may be missing from the folder; history then ends there.
+- **Time** is in Unix seconds, as its maker told. Order comes from parents alone.
+- A **label** is empty for none, else 1 to 64 of the characters `A-Z a-z 0-9 - _ . /`; a role is the same, never empty. A message has no control characters but newline and tab.
+- **Credits**, at most 16, say who took part and as what, which is the signer's claim; an unsigned snapshot has none.
+- The **signature** is BIP-340, by the signer's Nostr key, over the id of the NIP-01 event with kind 4911 (provisional), the snapshot's time and message as `created_at` and `content`, and the tags `["tree", <hex>]`, `["parent", <hex>]` for each parent, `["name", <label>]` if any, and `["credit", <key hex>, <role>]` for each credit, in this order. Any Nostr signer can therefore sign one. A signature proves who states this, not that the tree is good. A snapshot with a wrong signature is invalid.
+
+A manifest chunk starts with a byte other than zero, a tree chunk with one zero byte and a snapshot with two, so below a manifest none is taken for another.
+
+**In a folder.** The snapshot is content (one chunk) of a version record of state 4, at the manifest path `.kide/snapshots/<id>` in lower-case hexadecimal. Adding one creates that entry, dropping one makes it a tombstone, and adding it again continues the path's history; decisions are those of §5.6. Bytes at such a path that are no valid snapshot, or another's, are ignored when snapshots are read. Before a pull moves `HEAD` to a manifest that brings a snapshot record, its content must be a valid snapshot that is **whole**: its tree is valid, every object below it is in the store, every file is as long as its tree says, and a link's target is at most 65,536 bytes. The store may hold some of these bytes as another file's content, without what they link to; what is missing is then fetched. A snapshot that is still not whole, or not valid, makes the pull fail. Restoring an earlier manifest (§5.2) leaves snapshots as they are. Dropping a snapshot leaves its objects until garbage collection finds no root that needs them (§5.7).
+
+A snapshot may hold any file of the folder, as it was at any time. So whoever may not read some of a folder's paths may not read `.kide/snapshots/` either.
+
+**Names.** `@<label>` means the newest snapshot with the label: the one that no other with that label follows, directly or not. If there are several, the name is ambiguous, and an error; nothing chooses by time. If the configuration has `trust` lines for the label (§5.8), only snapshots signed by those keys count; a reader may narrow this to given keys further. An id may be shortened to its first 12 or more digits, if unique. A label moves by adding a snapshot that follows the one it names, so its earlier ones stay. Accepting someone's work on a label is a new snapshot, signed by who accepts, with the label's snapshot and the accepted one as parents.
+
+**Merging** is of two snapshots, and three-way. The base is their nearest common ancestor. If there are several, they are first merged with one another in the same way, in the order of their ids, and the result is the base; without any the base is empty. In a merge of ancestors, `content` conflicts stay marked in the result, and any other conflict leaves the path **disputed**, in the result and in whatever ancestors are merged with it after: against a disputed base neither side counts as unchanged, so the two sides are equal there or conflict. After a `mode` conflict only the executable bit is disputed. So no side's decision is lost untold. Histories that need more than 500 such merges inside one another are refused. Then for each path: what only one side changed is taken; equal changes are taken once; two files changed on both sides merge line by line, and their executable bits by themselves. Changes to touching lines conflict. The merge always yields a tree and lists every conflict with its kind; a path can have both `mode` and `content` or `binary`:
+
+| Kind | Meaning | What the tree gets |
+|---|---|---|
+| `content` | Both changed the same lines | Both, and the base, between `<<<<<<<`, `|||||||`, `=======` and `>>>>>>>` |
+| `binary` | Both changed a file that is no text, or is over 16 MiB | Ours |
+| `mode` | Both made the file, one of them executable | Ours |
+| `type` | One of the two is a link | Ours |
+| `delete` | One removed what the other changed | The changed one |
+| `nesting` | One has a file where the other has a directory | The directory |
+
+A merge changes no folder: whoever resolves it records the result as a snapshot with both as parents.
+
+**Taking snapshots in.** Whoever adds or drops snapshots prepares a directory `.kide/incoming/<name>/`: `objects/`, a store with what the folder may lack, then `request`, written last and whole: a line `add <id>` or `drop <id>` for each snapshot, at most 10,000 of either and 4 MiB in all, and optionally `expect <label> <id or -> <key hex>…`. The holder of the folder's lock, a daemon or the asker itself, renames it to `taken`, carries it out and writes `reply`. It changes nothing unless the label's newest snapshots, among those signed by the given keys if any, are exactly the expected one (`-`: none); and every snapshot is valid and whole. All of a request then becomes one new `HEAD`. So two programs that both replace the same snapshot under a label cannot both succeed on one device; on two devices they can, and the label is then ambiguous until a snapshot follows both. A request found `taken` without a reply is carried out again; if the folder already has all it adds and nothing it drops, it was done, and the reply says so whatever it expected. Garbage collection removes directories older than a day.
+
+**Recording a directory** leaves out what the folder's rules ignore (§5.8), and fails if that would leave out a file that a parent has, or if a file changes while it is read. **Writing a tree** needs an empty directory, and fails before writing if the device cannot have one of its names or would confuse two (§5.3).
+
 ## 6. Live documents
 
 Live documents are optional and built on the folder profile: a document's history is stored as ordinary files. The document engine is a CRDT (the first implementation uses Loro) reached through an interface with: the text; the version; export of updates since a version; import; a diff-based local edit; a fork at a version; and a snapshot.
@@ -593,7 +650,7 @@ Annotations (such as embeddings) are kept outside the format, in `.kide/annotati
 
 ## 8. Test vectors
 
-The values are produced by the reference implementation `crates/kide/reference/kide_ref.py`, written from this spec alone. An implementation must reproduce every value. They are never edited by hand: a change to any rule they depend on (§2, §3.1, §5.1 to §5.3) increments the folder format (§1, §5.4), updates the reference, and regenerates this section.
+The values are produced by the reference implementation `crates/kide/reference/kide_ref.py`, written from this spec alone. An implementation must reproduce every value. They are never edited by hand: a change to any rule they depend on (§2, §3.1, §5.1 to §5.3, §5.10) increments the folder format (§1, §5.4), updates the reference, and regenerates this section.
 
 **Inputs.**
 
@@ -607,6 +664,8 @@ Z: 1,048,576 zero bytes                                                         
 **Records.** Change metadata is empty. The state is the single byte given. v1 = (no parents, root of `hello\n`, state 0); v2 = ([v1], root of `hello world\n`, state 0); v3 = ([v2], tombstone: zero root, empty state); vx = ([v1], root of `hello\n`, state 1); vb = (no parents, root of B, state 0); vd = (no parents, root of empty content, state 3).
 
 vm moves v1 from `a.txt` to `renamed.txt`; vr restores its value forward after vm, with the manifest root below as provenance.
+
+**Snapshots.** The tree is `a.txt`, kind 0, `hello\n`; `b/c.bin`, kind 1, B; `d/`, kind 3. s1 = (that tree, no parents, no label, time 1,761,134,400, message `First\n`); s2 = (the same tree, [s1], label `main`, time 1,761,138,000, message `Say "hi"\n\tä\\`, where `\n` is a newline, `\t` a tab and `\\` one backslash). Neither has credits or a signature. The event id is that of s2 with one credit, 32 bytes `0xcd` as `author`, for the signer key of 32 bytes `0xab`. The manifest with s1 is the one below with s1 added in a record without parents.
 
 **Terms.** *Widest node:* the largest child count of any node in the tree. *Level:* the root node's level.
 
@@ -637,6 +696,11 @@ vm moves v1 from `a.txt` to `renamed.txt`; vr restores its value forward after v
 | Manifest root | `03dc07e212974fda5660c8be5b9971359fd06293fa8ba70a18e1df4ad7970623`, level 1 |
 | vm (move) | `183f361b2ce00b81b580a01b363edb798a26f2b7477a1cfcf2cdc400ad6f4d44` |
 | vr (forward restore) | `c0f2fc48c7eb41f20723f3c9eab07cdf95a0c062b54d27e4bfaa88a10cea5bfc` |
+| Tree root | `d63ea13488cc729c62768b2bc8334bc46df63d9fb12cc6cf13c02d3646befa63`, level 1 |
+| s1 | `1946aa81a8739542e066f20c5710abf85373efcc7c4e7006d7c1f148ed08ac65`, 66 bytes |
+| s2 | `fc4a6d8ae07010387911173af19f12d73fb39c6a90df140edcad266383e810a0`, 109 bytes |
+| Event id of s2 | `d4187082ccb91b4a98af23ba0989d0a6b3a2c781bd188b9d54dab745b2dc980e` |
+| Manifest root with s1 | `a693dbbe95fe7eddf49b56036a6edb921e3dd782cad9889645a866da171f7f44`, level 1 |
 
 ## 9. Parameter status and FIPS
 

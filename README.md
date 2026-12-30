@@ -4,7 +4,7 @@ Kide (Finnish: *crystal*) keeps folders equal across devices. It stores a folder
 
 Kide is a Rust library with a small command-line program. It is for people who build sync into their own applications. It knows about folders, versions, objects, peers and device keys. It knows nothing about users, accounts or permissions, beyond the hooks an application fills in.
 
-> **Status: pre-release.** The folder format is at version 8 and the protocol at version 8. Both can still change, without migrations; a device that meets another version refuses with a clear message. There is no stable API yet and nothing is on crates.io. Do not keep the only copy of anything in a Kide folder.
+> **Status: pre-release.** The folder format is at version 9 and the protocol at version 8. Both can still change, without migrations; a device that meets another version refuses with a clear message. There is no stable API yet and nothing is on crates.io. Do not keep the only copy of anything in a Kide folder.
 
 ## What it does
 

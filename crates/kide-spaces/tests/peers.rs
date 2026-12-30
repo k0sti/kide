@@ -8,6 +8,9 @@ use kide::folder::Folder;
 use kide::folder::net;
 use kide::folder::pull::{Pulling, pull};
 use kide::folder::scan::scan;
+use kide::folder::snapshots::{Reply, Request, Snapshots, submit, tree_of_dir};
+use kide::format::path::SNAPSHOTS;
+use kide::format::snapshot::Snapshot;
 use kide::hash::{Hash, h};
 use kide::iface::Transport;
 use kide::load::read_manifest;
@@ -28,6 +31,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
 
@@ -1609,6 +1613,105 @@ fn a_viewer_passes_on_merges_of_signed_edits() {
     assert_eq!(text(&b, "doc.md"), merged);
     assert_eq!(text(&b, "viv.md"), None);
     assert!(text(&b, "pic.bin").is_some());
+}
+
+/// Records the folder's files as a tree snapshot labelled `main`.
+fn record_tree(p: Peer, message: &str) -> Peer {
+    let (spaces, folder) = p;
+    let (root, rules) = (folder.root.clone(), folder.config.rules.clone());
+    let parents = Snapshots::of(&folder).unwrap().labelled("main", &[]);
+    drop(folder); // and its lock
+    let mut r = Request::new(&root).unwrap();
+    let s = Snapshot {
+        tree: tree_of_dir(r.store(), &root, &rules, &[]).unwrap(),
+        parents,
+        name: Some("main".into()),
+        time: 1,
+        message: message.into(),
+        credits: vec![],
+        signed: None,
+    };
+    r.add(&s).unwrap();
+    assert_eq!(submit(r, Duration::from_secs(5)).unwrap(), Reply::Done);
+    (spaces, Folder::open(&root).unwrap())
+}
+
+#[test]
+fn only_who_may_write_adds_and_drops_tree_snapshots() {
+    let (ed, viv) = (signer(51), signer(53));
+    let s = Shared::new("trees", &[(&ed, Role::Editor), (&viv, Role::Viewer)]);
+    let (e, mut v, mut b) = (s.peer("ed"), s.peer("viv"), s.peer("bob"));
+    let messages = |p: &Peer| {
+        let all = Snapshots::of(&p.1).unwrap().all;
+        all.into_values().map(|s| s.message).collect::<Vec<_>>()
+    };
+
+    let mut e = record_tree(e, "ed's");
+    commit_signed(&e.0, &s.id, &mut e.1, 20, &ed);
+    s.pull(&e, &mut v);
+    let mut v = record_tree(v, "viv's");
+    assert_eq!(messages(&v).len(), 2);
+    s.pull(&v, &mut b);
+    assert_eq!(
+        messages(&b),
+        ["ed's"],
+        "passed on by a viewer, whose own is not"
+    );
+
+    let root = v.1.root.clone();
+    let mut r = Request::new(&root).unwrap();
+    r.drop.extend(Snapshots::of(&b.1).unwrap().all.into_keys());
+    drop(v.1);
+    assert_eq!(submit(r, Duration::from_secs(5)).unwrap(), Reply::Done);
+    v.1 = Folder::open(&root).unwrap();
+    assert_eq!(messages(&v), ["viv's"]);
+    s.pull(&v, &mut b);
+    assert_eq!(messages(&b), ["ed's"], "nor does a viewer drop any");
+}
+
+#[test]
+fn the_public_reads_no_access_event_through_a_tree_snapshot() {
+    let mut s = Shared::new("leak", &[]);
+    let alice = signer(50);
+    let public = RuleOp::SetPublic { read_only: true };
+    s.spaces.apply_rule(&s.id, 14, public, &alice).unwrap();
+    commit_signed(&s.spaces, &s.id, &mut s.dir, 15, &alice);
+    let Shared {
+        tmp: _tmp,
+        spaces,
+        dir,
+        id,
+    } = s;
+    let mut events = fs::read_dir(dir.root.join(ACCESS_DIR)).unwrap();
+    let event = fs::read(events.next().unwrap().unwrap().path()).unwrap();
+    let spaces = Arc::new(spaces);
+    // A key nobody listed makes no difference; an owner's does.
+    let rule = spaces_read_rule(spaces.clone(), id, no_everyone());
+    let (stranger, owner) = (signer(77).public_key(), alice.public_key());
+    let snapshot = format!("{SNAPSHOTS}{}", "0".repeat(64));
+    for path in [
+        &format!("{ACCESS_DIR}/x"),
+        &format!("{DEVICES_DIR}/x"),
+        &snapshot,
+    ] {
+        assert!(!rule(None, path) && !rule(Some(&stranger), path), "{path}");
+        assert!(rule(Some(&owner), path), "{path}");
+    }
+    assert!(rule(None, "doc.md") && rule(Some(&stranger), "doc.md"));
+    let reads = |dir: &Folder, what: &[u8]| {
+        let head = dir.head;
+        let mut served = net::served(dir.store.clone(), move || head);
+        served.reads = Some(spaces_read_rule(spaces.clone(), id, no_everyone()));
+        let net = InProcess::default();
+        net.register("space", served);
+        let mut c = net.connect("space").unwrap();
+        c.hello(&Hash::ZERO).unwrap();
+        let got = c.fetch(&head, &[], &[]).unwrap();
+        got.iter().any(|(_, b)| b == what)
+    };
+    let (_, dir) = record_tree((KideSpaces::new(), dir), "the folder");
+    assert!(!reads(&dir, &event));
+    assert!(reads(&dir, b"one\n\ntwo\n\nthree\n"), "but the files");
 }
 
 #[test]

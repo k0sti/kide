@@ -7,7 +7,7 @@ use super::patch::{Patch, WitnessedMove};
 use crate::error::{Error, Result, invalid};
 use crate::format::FORMAT;
 use crate::format::manifest::PathEntry;
-use crate::format::path::check_path;
+use crate::format::path::{check_entry_path, check_path};
 use crate::hash::Hash;
 
 /// The version of the page frame and of the `k1` cursor.
@@ -248,7 +248,7 @@ impl Page {
         let snapshot = h.prior.is_none();
         let mut last: Option<&str> = None;
         for p in &self.patches {
-            check_path(p.path())?;
+            check_entry_path(p.path())?;
             if last.is_some_and(|l| l >= p.path()) {
                 return invalid("feed patches out of order");
             }

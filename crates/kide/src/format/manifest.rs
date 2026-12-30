@@ -1,7 +1,7 @@
 //! The folder profile's manifest (§5.1) and version state (§5.2).
 
 use super::node::{Root, build_with, chunk_entry_with};
-use super::path::{MAX_PATH, check_path, is_dir_path};
+use super::path::{MAX_PATH, check_entry_path, is_dir_path, snapshot_id};
 use super::record::Record;
 use super::{MAX, Params, Sink, gear};
 use crate::error::{Result, invalid};
@@ -22,6 +22,8 @@ pub enum Kind {
     Executable = 1,
     Symlink = 2,
     Directory = 3,
+    /// A snapshot (§5.10): never on disk.
+    Snapshot = 4,
 }
 
 impl Kind {
@@ -42,7 +44,8 @@ impl Kind {
             [1] => Kind::Executable,
             [2] => Kind::Symlink,
             [3] => Kind::Directory,
-            _ => return invalid("folder state is one byte, 0 to 3"),
+            [4] => Kind::Snapshot,
+            _ => return invalid("folder state is one byte, 0 to 4"),
         }))
     }
 }
@@ -102,7 +105,7 @@ pub fn decode_chunk(b: &[u8]) -> Result<Vec<PathEntry>> {
     let (mut entries, mut rest) = (Vec::new(), b);
     while !rest.is_empty() {
         let (e, n) = PathEntry::decode(rest)?;
-        check_path(&e.path)?;
+        check_entry_path(&e.path)?;
         entries.push(e);
         rest = &rest[n..];
     }
@@ -158,7 +161,7 @@ pub(crate) fn manifest_cut_points_with(
 /// tombstone) has size and mtime 0.
 pub(crate) fn check_entries(entries: &[PathEntry]) -> Result<()> {
     for e in entries {
-        check_path(&e.path)?;
+        check_entry_path(&e.path)?;
         if is_dir_path(&e.path) && (e.size, e.mtime) != (0, 0) {
             return invalid(format!("{:?} has a size or mtime", e.path));
         }
@@ -190,6 +193,12 @@ pub fn validate(
         if dir != is_dir_path(&e.path) {
             return invalid(format!("{:?} disagrees with its record's kind", e.path));
         }
+        if (kind == Kind::Snapshot) != snapshot_id(&e.path).is_some() {
+            return invalid(format!("{:?} disagrees with its record's kind", e.path));
+        }
+        if kind == Kind::Snapshot && e.mtime != 0 {
+            return invalid(format!("snapshot {:?} has an mtime", e.path));
+        }
         if e.size != len {
             return invalid(format!("{:?}: size {} of content {len}", e.path, e.size));
         }
@@ -198,7 +207,13 @@ pub fn validate(
         }
         if dir { &mut dirs } else { &mut files }.insert(e.path.as_str());
     }
-    for p in files.iter().chain(&dirs) {
+    check_nesting(&files, &dirs)
+}
+
+/// No path lies below a file, or below an empty directory other than its
+/// own.
+pub(super) fn check_nesting(files: &HashSet<&str>, dirs: &HashSet<&str>) -> Result<()> {
+    for p in files.iter().chain(dirs) {
         for (j, _) in p.match_indices('/') {
             let below_file = files.contains(&p[..j]);
             let below_dir = j + 1 < p.len() && dirs.contains(&p[..=j]);
@@ -224,9 +239,20 @@ pub fn build_manifest_with(entries: &[PathEntry], p: &Params, sink: &mut Sink) -
         e.encode_into(&mut data);
         ends.push(data.len());
     }
+    build_entries(&data, &ends, p, sink)
+}
+
+/// Stores content cut only where entries end (§5.1): `ends` are the end
+/// offsets of the entries in `data`.
+pub(super) fn build_entries(
+    data: &[u8],
+    ends: &[usize],
+    p: &Params,
+    sink: &mut Sink,
+) -> Result<Root> {
     let mut start = 0;
     let mut chunks = Vec::new();
-    for end in manifest_cut_points_with(&data, &ends, p) {
+    for end in manifest_cut_points_with(data, ends, p) {
         let chunk = &data[start..end];
         let e = chunk_entry_with(chunk, p);
         sink(&e.id, chunk)?;

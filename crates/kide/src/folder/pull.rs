@@ -11,8 +11,10 @@ use super::net::Manifests;
 use super::plan::{Plan, plan};
 use super::repair::repair;
 use super::scan::{ScanReport, scan};
+use super::snapshots::Whole;
 use crate::error::{Error, Result, invalid};
 use crate::fetch::{FetchReport, fetch};
+use crate::format::path::snapshot_id;
 use crate::hash::Hash;
 use crate::iface::{ChangeSource, Resolver, Session, Transport, Workspace};
 use crate::load::validate_manifest;
@@ -180,8 +182,30 @@ fn merge(
     if let Some(review) = review {
         review(&mut p, &folder.index)?;
     }
+    match whole_snapshots(folder, &p) {
+        Err(Error::NotFound(id)) if !folder.damaged() => {
+            log!("{id} is missing below a snapshot: fetching all that is absent");
+            repair(folder, session, &[r.remote])?;
+            whole_snapshots(folder, &p)?;
+        }
+        done => done?,
+    }
     r.decided = p.decided;
     r.merged = p.merged.clone();
     r.apply = apply(folder, ws, &p)?;
+    Ok(())
+}
+
+/// Checks every snapshot the plan brings (§5.10): the fetch takes an object
+/// for whole that the store holds as a file's content only.
+fn whole_snapshots(folder: &Folder, p: &Plan) -> Result<()> {
+    let mut whole = Whole::new(&*folder.store);
+    for (path, target) in p.changes(&folder.index) {
+        if let Some(t) = target.filter(|t| t.kind.is_some())
+            && snapshot_id(path).is_some()
+        {
+            whole.record(&t.version)?;
+        }
+    }
     Ok(())
 }

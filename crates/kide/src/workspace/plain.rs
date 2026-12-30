@@ -20,6 +20,7 @@ pub struct PlainFolder {
     root: PathBuf,
     trash: PathBuf,
     read_only: bool,
+    fsync: bool,
 }
 
 /// Where the parents of a path lead.
@@ -45,6 +46,7 @@ impl PlainFolder {
             root: root.into(),
             trash: trash.into(),
             read_only: false,
+            fsync: true,
         }
     }
 
@@ -54,6 +56,15 @@ impl PlainFolder {
         PlainFolder {
             read_only: true,
             ..PlainFolder::new(root)
+        }
+    }
+
+    /// Does not wait for the disk after each file, for a directory that can
+    /// be written again.
+    pub fn without_fsync(self) -> PlainFolder {
+        PlainFolder {
+            fsync: false,
+            ..self
         }
     }
 
@@ -164,7 +175,7 @@ impl PlainFolder {
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
             _ => {} // left by an interrupted write, or none
         }
-        let done = make_tmp(&tmp, kind, content, mtime).and_then(|()| {
+        let done = make_tmp(&tmp, kind, content, mtime, self.fsync).and_then(|()| {
             if let Some(expect) = expect {
                 if self.stat(path)? != expect {
                     return Ok(false); // changed meanwhile: the next scan sees it
@@ -278,6 +289,7 @@ impl Workspace for PlainFolder {
                 }
                 Ok(Box::new(f))
             }
+            Kind::Snapshot => invalid(format!("{path:?} is a snapshot")), // never on disk
         }
     }
 
@@ -377,9 +389,9 @@ fn free_slot(trash: &Path, path: &str) -> Result<PathBuf> {
     Err(io_err(ErrorKind::Other, path, "no free trash slot"))
 }
 
-/// Writes the new file or link at `tmp`: content, mode, mtime, fsync. A
+/// Writes the new file or link at `tmp`: content, mode, mtime. A
 /// link's own mtime is not synchronised (§5.1), so it keeps the disk's.
-fn make_tmp(tmp: &Path, kind: Kind, content: &mut dyn Read, mtime: i64) -> Result<()> {
+fn make_tmp(tmp: &Path, kind: Kind, content: &mut dyn Read, mtime: i64, fsync: bool) -> Result<()> {
     if kind == Kind::Symlink {
         let mut target = Vec::new();
         content.read_to_end(&mut target)?;
@@ -391,7 +403,10 @@ fn make_tmp(tmp: &Path, kind: Kind, content: &mut dyn Read, mtime: i64) -> Resul
     io::copy(content, &mut f)?;
     crate::os::set_executable(&f, exec)?; // past the umask
     f.set_modified(from_ns(mtime))?;
-    Ok(f.sync_all()?)
+    if fsync {
+        f.sync_all()?;
+    }
+    Ok(())
 }
 
 /// `.<name>.kide-tmp` beside `full`, the name cut to fit 255 bytes.

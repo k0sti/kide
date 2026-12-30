@@ -1,11 +1,12 @@
 //! `.kide/config` (§5.8): one `key = value` per line, `#` starts a comment.
-//! `device`, `ignore` and `sync` may repeat; every other key appears at
+//! `device`, `ignore`, `sync` and `trust` may repeat; every other key appears at
 //! most once.
 
 use super::npub::Key;
 use super::rules::Rules;
 use crate::error::{Result, invalid};
 use crate::format::W;
+use crate::format::snapshot::is_label;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -64,6 +65,9 @@ pub struct Config {
     pub pull_interval: u64,
     pub trash_days: u64,
     pub keep_days: u64,
+    /// Whose snapshots a label may name (§5.10): one key per line; a label
+    /// without any may name anybody's.
+    pub trust: Vec<(String, Key)>,
     /// Whether a scan refuses to record a lost or mostly deleted folder
     /// (§5.5).
     pub guard: bool,
@@ -83,6 +87,7 @@ impl Default for Config {
             pull_interval: 10,
             trash_days: 30,
             keep_days: 30,
+            trust: Vec::new(),
             guard: true,
         }
     }
@@ -103,6 +108,7 @@ pub const TEMPLATE: &str = "# Kide folder configuration (SPEC.md section 5.8)
 # pull_interval = 10        # seconds
 # trash_days    = 30
 # keep_days     = 30
+# trust         = <label> npub1... # @label is only what this key signed, repeatable
 # guard         = on        # or off: record a lost or mostly deleted folder unasked
 ";
 
@@ -128,7 +134,7 @@ impl Config {
             if key.is_empty() || value.is_empty() {
                 return at("empty key or value".into());
             }
-            if !["device", "ignore", "sync"].contains(&key) && seen.contains(&key) {
+            if !["device", "ignore", "sync", "trust"].contains(&key) && seen.contains(&key) {
                 return at(format!("{key} appears twice"));
             }
             seen.push(key);
@@ -174,6 +180,17 @@ impl Config {
             "pull_interval" => self.pull_interval = number(1)?,
             "trash_days" => self.trash_days = number(0)?,
             "keep_days" => self.keep_days = number(0)?,
+            "trust" => {
+                let parts: Vec<&str> = value.split_whitespace().collect();
+                let [label, key] = parts[..] else {
+                    return Err("trust = <label> <npub or hex key>".into());
+                };
+                let key = Key::parse(key).map_err(|e| e.to_string())?;
+                if !is_label(label) {
+                    return Err(format!("{label:?} is not a label"));
+                }
+                self.trust.push((label.into(), key));
+            }
             "guard" => {
                 self.guard = match value {
                     "on" => true,

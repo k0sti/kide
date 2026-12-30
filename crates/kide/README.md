@@ -1,6 +1,6 @@
 # Kide
 
-Kide keeps an ordinary folder equal on your own devices. It stores the folder as content-defined hash trees, so an edit costs only the chunks it touches, and keeps a version history per file, so concurrent edits are merged or kept as conflict copies instead of lost. Text files keep their whole history's content, and concurrent edits of a prose file (Markdown, plain text, Org, reStructuredText, AsciiDoc) merge line by line, with no conflict copy; code and data files keep a conflict copy instead. `SPEC.md` (folder format 8, protocol 8) is the normative description; this file is a short user guide.
+Kide keeps an ordinary folder equal on your own devices. It stores the folder as content-defined hash trees, so an edit costs only the chunks it touches, and keeps a version history per file, so concurrent edits are merged or kept as conflict copies instead of lost. Text files keep their whole history's content, and concurrent edits of a prose file (Markdown, plain text, Org, reStructuredText, AsciiDoc) merge line by line, with no conflict copy; code and data files keep a conflict copy instead. `SPEC.md` (folder format 9, protocol 8) is the normative description; this file is a short user guide.
 
 ## Commands
 
@@ -14,6 +14,7 @@ Every command works in the folder given by `-C <dir>`, or the current directory.
 | `kide log <path>` | Shows a path's version history in `HEAD`, newest first: one line per version with its lanes (`*` the version, `\|` a lane passing by, `/` a lane joining it), the first 12 hex digits of its id, how it came about (`new`, `edit`, `copy`, `merge`, `delete`), its size, and a merge's parents |
 | `kide verify [--repair [device]]` | Re-hashes every stored object and checks `HEAD`; with `--repair`, drops corrupt objects and fetches what is missing from a device. A pull repairs on its own once the store has dropped a corrupt object |
 | `kide checkout <root\|HEAD> <dir>` | Writes a root's files into an empty directory |
+| `kide snapshot`, `snapshots`, `show`, `diff`, `merge`, `fetch`, `drop`, `sign` | Snapshots of whole trees (see below); `checkout` takes one too |
 | `kide gc` | Removes objects that no root needs, trash older than `trash_days` and retained roots older than `keep_days` |
 | `kide serve` | Serves `HEAD` to the configured devices until interrupted |
 | `kide pull [device]` | Pulls from one configured device, or from all of them in turn |
@@ -50,11 +51,32 @@ history/trash, and publishes new forward versions for peers. HEAD never rewinds.
 Changed paths during application are left and reported; a partial restore exits
 unsuccessfully. Applications use `folder::moves::move_path` and
 `folder::restore::restore_tree`, passing their reviewed current HEAD to restore.
-Format 8 replaces format 7 without migrations; older folders are refused.
+Format 9 replaces format 8 without migrations; older folders are refused.
 
 Applications: [embedding moves, history and forward undo](EMBEDDING.md) gives the
 exact calls, expected-HEAD checks, disk-layout distinction and error handling,
 plus requirements for application-owned offline format conversion.
+
+## Snapshots
+
+A snapshot records a whole tree with a message, what it follows and, if you like, a label and a signature. It lives in the folder's history, never on disk, and syncs like the files do.
+
+```
+kide -C ~/work snapshot -m "First draft" --name main     # the folder's own files
+kide -C ~/work snapshots                                 # newest first
+kide -C ~/work diff @main                                # what it changed
+kide -C ~/work checkout @main /tmp/draft                 # into an empty directory
+```
+
+To work apart, check a snapshot out, change it there, and record the directory with `--tree`; no other program has to stop. `merge` puts two snapshots together in an empty directory and exits with 3 if there are conflicts, which it marks in the text and lists. Record the result with both as `--parent`, and with `--expect` the label moves only if nobody moved it meanwhile (exit code 4 if somebody did). Exit code 5 says that a name fits several snapshots, 6 that it fits none:
+
+```
+kide -C ~/work merge @main <proposal> /tmp/merged
+kide -C ~/work snapshot -m "Accept it" --tree /tmp/merged \
+    --parent <main> --parent <proposal> --name main --expect <main>
+```
+
+`--signer <cmd>` signs: `<cmd> pubkey` prints a public key in hex, and `<cmd> sign` reads a Nostr event and prints its signature, so the key stays with that program. `kide sign <keyfile>` is such a command. A label is no proof of who gave it: write `trust = main <npub>` in the configuration, or pass `--by <npub>`, to count only one key's snapshots. `fetch` copies snapshots from another folder on the machine after checking them. `drop` removes some; `gc` frees their files after `keep_days`.
 
 ## Configuration
 
@@ -73,6 +95,7 @@ scan_interval = 10          # seconds
 pull_interval = 10          # seconds
 trash_days    = 30
 keep_days     = 30
+trust         = main npub1… # @main is only what this key signed; repeatable
 guard         = on          # or off: scans record a lost or mostly deleted folder unasked
 ```
 

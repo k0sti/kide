@@ -9,7 +9,7 @@
 use crate::error::{Error, Result, invalid};
 use crate::file::{read_or_empty, write_atomic};
 use crate::format::manifest::{Kind, PathEntry};
-use crate::format::path::check_path;
+use crate::format::path::check_entry_path;
 use crate::hash::Hash;
 use crate::iface::{self, Checked, Meta};
 use std::collections::BTreeMap;
@@ -152,13 +152,14 @@ fn decode_record(rec: &str) -> Result<(&str, Entry)> {
         return invalid(format!("index record with {} fields", f.len()));
     };
     let bad = |what: &str| Error::Invalid(format!("index record for {path:?}: bad {what}"));
-    check_path(path).map_err(|_| bad("path"))?;
+    check_entry_path(path).map_err(|_| bad("path"))?;
     let kind = match state {
         "-" => None,
         "0" => Some(Kind::Regular),
         "1" => Some(Kind::Executable),
         "2" => Some(Kind::Symlink),
         "3" => Some(Kind::Directory),
+        "4" => Some(Kind::Snapshot),
         _ => return Err(bad("state")),
     };
     let disk = match (dmtime, inode, at) {

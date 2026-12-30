@@ -5,6 +5,11 @@
 //! hunks of both sides take the first side's version of those lines, then
 //! the second's, or one version if both made the same change.
 
+#[cfg(any(unix, windows))]
+mod marked;
+#[cfg(any(unix, windows))]
+pub(crate) use marked::{merge3_marked, unified};
+
 /// The longest edit distance, in lines, a diff explores before giving up.
 pub(crate) const MAX_EDITS: usize = 4096;
 
@@ -17,6 +22,27 @@ pub fn is_text(bytes: &[u8]) -> bool {
 /// Merges the changes `a` and `b` made to `base`; `None` if a diff gives up.
 /// A missing final newline is the state of the side that changed it.
 pub fn merge3(base: &[u8], a: &[u8], b: &[u8]) -> Option<Vec<u8>> {
+    merge3_with(base, a, b, &mut Both)
+}
+
+/// What becomes of base lines both sides changed.
+trait Clash {
+    /// Whether hunks that only touch clash too.
+    const TOUCH: bool;
+    fn write(&mut self, base: &[u8], a: &[u8], b: &[u8], out: &mut Vec<u8>);
+}
+
+/// Both versions, the first side's first (§5.6).
+struct Both;
+
+impl Clash for Both {
+    const TOUCH: bool = false;
+    fn write(&mut self, _: &[u8], a: &[u8], b: &[u8], out: &mut Vec<u8>) {
+        out.extend([a, b].concat());
+    }
+}
+
+fn merge3_with<C: Clash>(base: &[u8], a: &[u8], b: &[u8], clash: &mut C) -> Option<Vec<u8>> {
     if a == base || a == b {
         return Some(b.to_vec());
     }
@@ -29,7 +55,7 @@ pub fn merge3(base: &[u8], a: &[u8], b: &[u8]) -> Option<Vec<u8>> {
         false => [t, b"\n"].concat(),
     };
     let (o, x, y) = (newline(base), newline(a), newline(b));
-    let mut out = merge_lines(&lines(&o), &lines(&x), &lines(&y))?;
+    let mut out = merge_lines(&lines(&o), &lines(&x), &lines(&y), clash)?;
     let keep_end = match ends(a) != ends(base) {
         true => ends(a),
         false => ends(b),
@@ -89,9 +115,11 @@ fn apply(o: &[&[u8]], x: &[&[u8]], hs: &[Hunk], (from, to): (usize, usize)) -> V
 }
 
 /// Applies both sides' hunks to the base. Hunks that overlap form a group
-/// over the union of their base lines; a group takes the first side's
-/// version of those lines, then the second's, or one of them if equal.
-fn merge_lines(o: &[&[u8]], a: &[&[u8]], b: &[&[u8]]) -> Option<Vec<u8>> {
+/// over the union of their base lines; a group takes what `clash` makes of
+/// both sides' versions of those lines, or one of them if equal.
+fn merge_lines<C: Clash>(o: &[&[u8]], a: &[&[u8]], b: &[&[u8]], clash: &mut C) -> Option<Vec<u8>> {
+    let overlap =
+        |h: &Hunk, g: &Hunk| overlap(h, g) || (C::TOUCH && h.o.0 <= g.o.1 && g.o.0 <= h.o.1);
     let (ha, hb) = (hunks(o, a)?, hunks(o, b)?);
     let (mut i, mut j, mut at) = (0, 0, 0);
     let mut out = Vec::new();
@@ -121,10 +149,10 @@ fn merge_lines(o: &[&[u8]], a: &[&[u8]], b: &[&[u8]]) -> Option<Vec<u8>> {
             out.extend(o[at..group.o.0].concat());
             let va = apply(o, a, &ha[i0..i], group.o);
             let vb = apply(o, b, &hb[j0..j], group.o);
-            if va != vb {
-                out.extend(va);
+            match va == vb {
+                true => out.extend(vb),
+                false => clash.write(&o[group.o.0..group.o.1].concat(), &va, &vb, &mut out),
             }
-            out.extend(vb);
             at = group.o.1;
             continue;
         }

@@ -1,5 +1,5 @@
 //! Kide: folders as content-defined hash trees, synchronised between one
-//! user's own devices. `SPEC.md` (folder format 8, protocol 8) is normative;
+//! user's own devices. `SPEC.md` (folder format 9, protocol 8) is normative;
 //! section numbers (§) refer to it.
 //!
 //! The modules that use the file system (the pack store, workspaces, change

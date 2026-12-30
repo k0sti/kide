@@ -22,6 +22,7 @@ pub mod restore;
 pub mod roots;
 pub mod rules;
 pub mod scan;
+pub mod snapshots;
 pub mod verify;
 #[cfg(all(feature = "watch", not(target_arch = "wasm32")))]
 pub mod watch;

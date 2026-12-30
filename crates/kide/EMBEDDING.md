@@ -1,6 +1,6 @@
 # Moves, history and forward undo in an application
 
-This is an integration guide for format 8. [SPEC §5.2](SPEC.md#52-version-state)
+This is an integration guide for format 9. [SPEC §5.2](SPEC.md#52-version-state)
 defines the behavior. The native folder engines require a filesystem; a browser
 application needs its own operation engine over the format and workspace traits.
 
@@ -206,6 +206,9 @@ heuristic decoding or a new library with its format check disabled. This public
 repository starts at format 8; old development commits require their archived
 source. Do not add a legacy dependency to the current library.
 
+Format 9 adds snapshots and keeps every format-8 object as it is, so records
+written as below are format-9 records too.
+
 The converter's contract is:
 
 1. Inventory profile roots before traversal. Folder HEADs and retained roots are
@@ -254,12 +257,12 @@ The converter's contract is:
    removed stores and accounts-like `Doc`s. Cover absent optional history content,
    missing/corrupt required objects, invalid graphs, budgets, interruption/resume,
    deterministic reruns and application reference guards. Reopen the converted
-   stores with format 8 and verify their complete required closures. No real data
+   stores with format 9 and verify their complete required closures. No real data
    enters fixtures or this repository.
 8. Fence all writers for final verification and activate one complete journalled
    generation, including application references and format stamps. Keep source,
    mappings and a verified rollback backup. A format-7 client cannot upload through
-   the ordinary format-8 protocol: drain it before cutover or preserve unuploaded
+   the ordinary format-9 protocol: drain it before cutover or preserve unuploaded
    work for recovery, then verify a fresh download. Never initialize fresh history
    over unsynced work or remove the old copy on a version mismatch.
 

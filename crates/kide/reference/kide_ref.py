@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Independent reference for the Kide format, written from crates/kide/SPEC.md (folder format 7) alone.
+"""Independent reference for the Kide format, written from crates/kide/SPEC.md (folder format 9) alone.
 
 Covers §2 (core format), §3.1 (version records), §5.1-5.3 (manifest, version state,
-names) and prints the §8 test vectors. `--check` runs self-checks.
+names), the objects of §5.10 (snapshots and their trees; signatures are not checked) and prints the §8 test vectors. `--check` runs self-checks.
 """
 import hashlib
+import json
 import random
 import struct
 import sys
 import time
+import unicodedata
 
 
 class Invalid(Exception):
@@ -251,7 +253,7 @@ def decode_record(enc, store=None):
 
 
 # §5.2 Version state of the folder profile
-REGULAR, EXECUTABLE, SYMLINK, DIRECTORY = b"\x00", b"\x01", b"\x02", b"\x03"
+REGULAR, EXECUTABLE, SYMLINK, DIRECTORY, SNAPSHOT = b"\x00", b"\x01", b"\x02", b"\x03", b"\x04"
 
 
 def record_change(enc):
@@ -287,8 +289,8 @@ def validate_folder_record(enc, store=None):
     validate_change(record_change(enc))
     if record_change(enc) and len(parents) != 1:
         raise Invalid("folder operation needs exactly one parent")
-    if root != NO_CONTENT and (len(state) != 1 or state[0] > 3):
-        raise Invalid("folder state is one byte 0..3")
+    if root != NO_CONTENT and (len(state) != 1 or state[0] > 4):
+        raise Invalid("folder state is one byte 0..4")
     return parents, root, state
 
 
@@ -311,6 +313,15 @@ def valid_path(p):
         return False
     comps = (p[:-1] if p.endswith(b"/") else p).split(b"/")
     return all(valid_component(c, j == 0) for j, c in enumerate(comps))
+
+
+SNAPSHOTS = b".kide/snapshots/"
+
+
+def is_snapshot_path(p):
+    """§5.10: the reserved prefix and 64 lower-case hexadecimal digits."""
+    name = p[len(SNAPSHOTS):]
+    return p.startswith(SNAPSHOTS) and len(name) == 64 and all(c in b"0123456789abcdef" for c in name)
 
 
 # §5.1 Manifest
@@ -357,7 +368,7 @@ def validate_manifest_chunk(chunk):
     """§5.1 validation of one chunk: complete entries, valid and strictly ascending paths."""
     validate_chunk(chunk, manifest=True)
     entries = decode_entries(chunk)
-    if not all(valid_path(e[0]) for e in entries):
+    if not all(valid_path(e[0]) or is_snapshot_path(e[0]) for e in entries):
         raise Invalid("invalid path")
     if any(a[0] >= b[0] for a, b in zip(entries, entries[1:])):
         raise Invalid("paths not strictly ascending")
@@ -381,6 +392,8 @@ def validate_manifest(root_id, store):
             continue  # the trailing-`/` rule is applied to live entries only (see report)
         if path.endswith(b"/") != is_dir:
             raise Invalid("trailing / does not match the directory kind")
+        if is_snapshot_path(path) != (state == SNAPSHOT) or (state == SNAPSHOT and mtime):
+            raise Invalid("a snapshot's path, kind and mtime disagree")
         if size != content_length(root, 1, store):
             raise Invalid("size differs from content length")
         (live_dirs if is_dir else live_files).add(path)
@@ -390,6 +403,89 @@ def validate_manifest(root_id, store):
                                  (path[:j + 1] in live_dirs and j + 1 < len(path))):
                 raise Invalid("live entry below a live file or empty directory")
     return entries
+
+
+# §5.10 Snapshots and their trees
+
+def encode_tree_entry(path, kind, root, size):
+    return b"\0" + path + b"\0" + kind + root + u64(size)
+
+
+def tree_root(entries, store):
+    """Entries (path, kind byte, content root, size), stored as a manifest is (§5.1)."""
+    data, ends = bytearray(), []
+    for e in sorted(entries):
+        data += encode_tree_entry(*e)
+        ends.append(len(data))
+    root = content_root(bytes(data), store, ends)[0]
+    validate_tree(root, store)
+    return root
+
+
+def decode_tree_chunk(chunk):
+    out, off = [], 0
+    validate_chunk(chunk, manifest=True)
+    while off < len(chunk):
+        z = chunk.find(b"\0", off + 1)
+        if chunk[off] or z < 0 or z + 42 > len(chunk):
+            raise Invalid("partial tree entry")
+        out.append((chunk[off + 1:z], chunk[z + 1:z + 2], chunk[z + 2:z + 34], rd_u64(chunk, z + 34)))
+        off = z + 42
+    return out
+
+
+def validate_tree(root, store):
+    entries = [e for c in leaf_chunks(root, store) for e in decode_tree_chunk(c)]
+    if any(a[0] >= b[0] for a, b in zip(entries, entries[1:])):
+        raise Invalid("tree paths not strictly ascending")
+    dirs = {p for p, kind, _, _ in entries if kind == DIRECTORY}
+    files = {p for p, *_ in entries} - dirs
+    for path, kind, _, size in entries:
+        if not valid_path(path) or kind > DIRECTORY or path.endswith(b"/") != (kind == DIRECTORY):
+            raise Invalid("tree entry's path or kind")
+        if kind == DIRECTORY and size:
+            raise Invalid("directory with a size")
+        for j, byte in enumerate(path):
+            if byte == 0x2F and (path[:j] in files or (path[:j + 1] in dirs and j + 1 < len(path))):
+                raise Invalid("tree entry below a file or empty directory")
+    return entries
+
+
+MAGIC = b"\0\0kide-snapshot"
+EVENT_KIND = 4911
+
+
+def valid_label(s):
+    return 1 <= len(s) <= 64 and all(c.isascii() and (c.isalnum() or c in "-_./") for c in s)
+
+
+def encode_snapshot(tree, parents, name, seconds, message, credits=(), signed=b""):
+    """`name` and roles are text, "" for no label; `signed` is key and signature, or nothing."""
+    if len(parents) > 16 or len(set(parents)) != len(parents) or len(credits) > 16:
+        raise Invalid("snapshot parents or credits")
+    if (name and not valid_label(name)) or not all(valid_label(r) for _, r in credits):
+        raise Invalid("snapshot label or role")
+    if any(unicodedata.category(c) == "Cc" and c not in "\n\t" for c in message):
+        raise Invalid("control character in a message")
+    if (credits and not signed) or len(signed) not in (0, 96):
+        raise Invalid("credits or signature")
+    text = message.encode()
+    out = MAGIC + tree + bytes([len(parents)]) + b"".join(parents) + u64(seconds)
+    out += bytes([len(name)]) + name.encode() + struct.pack("<H", len(text)) + text
+    out += bytes([len(credits)])
+    out += b"".join(k + bytes([len(r)]) + r.encode() for k, r in credits) + signed
+    if len(out) > MAX:
+        raise Invalid("snapshot too long")
+    return out
+
+
+def event_id(key, tree, parents, name, seconds, message, credits=()):
+    """NIP-01: what a signature by `key` is over."""
+    tags = [["tree", tree.hex()]] + [["parent", p.hex()] for p in parents]
+    tags += [["name", name]] if name else []
+    tags += [["credit", k.hex(), r] for k, r in credits]
+    event = [0, key.hex(), seconds, EVENT_KIND, tags, message]
+    return H(json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode())
 
 
 # §8 Inputs
@@ -431,6 +527,23 @@ def manifest_entries(v):
             (b"d/", H(v["vd"]), 0, 0)]
 
 
+def snapshots(store):
+    """§8: the tree, s1, s2 and the fields of s2."""
+    root = {n: content_root(d, store)[0] for n, d in [("a", b"hello\n"), ("b", input_B()), ("e", b"")]}
+    tree = tree_root([(b"a.txt", REGULAR, root["a"], 6), (b"b/c.bin", EXECUTABLE, root["b"], 262144),
+                      (b"d/", DIRECTORY, root["e"], 0)], store)
+    s1 = encode_snapshot(tree, [], "", 1761134400, "First\n")
+    fields = (tree, [H(s1)], "main", 1761138000, 'Say "hi"\n\t\u00e4\\')
+    return tree, s1, encode_snapshot(*fields), fields
+
+
+def snapshot_entry(enc, store):
+    """The manifest entry (§5.10) of a new snapshot."""
+    record = encode_record([], content_root(enc, store)[0], SNAPSHOT)
+    store[H(record)] = record
+    return (SNAPSHOTS + H(enc).hex().encode(), H(record), len(enc), 0)
+
+
 def vectors():
     store, rows = {}, []
     data = inputs()
@@ -463,6 +576,15 @@ def vectors():
     for name, enc in [("vm (move)", vm), ("vr (forward restore)", vr)]:
         validate_folder_record(enc)
         rows.append((name, "`%s`" % H(enc).hex()))
+    tree, s1, s2, fields = snapshots(store)
+    rows.append(("Tree root", "`%s`, level %d" % (tree.hex(), store[tree][0])))
+    for name, enc in [("s1", s1), ("s2", s2)]:
+        rows.append((name, "`%s`, %d bytes" % (H(enc).hex(), len(enc))))
+    who = b"\xab" * 32
+    rows.append(("Event id of s2", "`%s`" % event_id(who, *fields, [(b"\xcd" * 32, "author")]).hex()))
+    ms = manifest_root(manifest_entries(v) + [snapshot_entry(s1, store)], store)[0]
+    validate_manifest(ms, store)
+    rows.append(("Manifest root with s1", "`%s`, level %d" % (ms.hex(), store[ms][0])))
     return rows
 
 
@@ -674,7 +796,7 @@ def check_records():
            encode_record([], root, bytes(S + 1)),
            u64(2) + a + root]
     rej = all(rejects(decode_record, b, st) for b in bad) and rejects(decode_record, under, st)
-    rej &= not rejects(decode_record, merge, st) and rejects(validate_folder_record, encode_record([], root, b"\4"))
+    rej &= not rejects(decode_record, merge, st) and rejects(validate_folder_record, encode_record([], root, b"\5"))
     moved = b"\x01\x05\x00a.txt\x05\x00b.txt"
     op = encode_record([c], root, REGULAR, moved)
     rt &= encode_record(*decode_record(op), record_change(op)) == op
@@ -686,9 +808,31 @@ def check_records():
                   "merge under merge rejected", rej)]
 
 
+def check_snapshots():
+    st = {}
+    v = records(st)
+    tree, s1, _, _ = snapshots(st)
+    root = content_root(b"x", st)[0]
+    ok = len(validate_tree(tree, st)) == 3 and tree_root([], st) == content_root(b"", st)[0]
+    one = lambda p, k=REGULAR, n=1: (p, k, root, n)
+    bad_trees = [[one(b".kide/x")], [one(b"d/")], [one(b"a", DIRECTORY, 0)], [one(b"d/", DIRECTORY)],
+                 [one(b"a"), one(b"a/b")], [one(b"d/", DIRECTORY, 0), one(b"d/x")], [one(b"a", SNAPSHOT)],
+                 [one(b"a"), one(b"a")]]
+    ok &= all(rejects(tree_root, t, st) for t in bad_trees)
+    p = H(b"p")
+    bad = [(tree, [p, p], "", 0, ""), (tree, [H(u64(i)) for i in range(17)], "", 0, ""), (tree, [], "a b", 0, ""),
+           (tree, [], "", 0, "\r"), (tree, [], "", 0, "x" * MAX), (tree, [], "", 0, "", [(p, "author")])]
+    ok &= all(rejects(encode_snapshot, *b) for b in bad)
+    e, base = snapshot_entry(s1, st), manifest_entries(v)
+    wrong = [(b"s",) + e[1:], e[:3] + (1,), (e[0], H(v["v1"]), 6, 0), (e[0].upper(),) + e[1:]]
+    ok &= not rejects(validate_manifest, manifest_root(base + [e], st)[0], st)
+    ok &= all(rejects(validate_manifest, manifest_root(base + [w], st)[0], st) for w in wrong)
+    return [check("snapshots, their trees and manifest entries: each broken rule rejected", ok)]
+
+
 def self_checks():
     rng, data = random.Random(1), inputs()
-    results = check_chunking(data, rng) + check_trees(data) + check_manifest(rng) + check_records()
+    results = check_chunking(data, rng) + check_trees(data) + check_manifest(rng) + check_records() + check_snapshots()
     return all(results)
 
 

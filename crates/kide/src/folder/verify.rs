@@ -1,6 +1,7 @@
 //! `kide verify`: re-hash every stored object, then check that `HEAD`
 //! names a valid manifest (§5.1) whose live content is all stored.
 
+use super::snapshots::Whole;
 use crate::error::{Error, Result};
 use crate::format::manifest::Kind;
 use crate::hash::Hash;
@@ -39,8 +40,10 @@ pub fn verify(store: &dyn ObjectStore, head: &Hash) -> Result<VerifyReport> {
             return Ok(r);
         }
     };
+    let mut whole = Whole::new(store);
     for e in entries {
         let content = load::record(store, &e.version).and_then(|rec| match Kind::of(&rec)? {
+            Some(Kind::Snapshot) => whole.record(&e.version),
             Some(_) => read_content(store, &rec.root).map(drop),
             None => Ok(()),
         });

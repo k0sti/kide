@@ -117,7 +117,9 @@ pub struct Admission {
 }
 
 /// Whether a peer may read the object at a path (§4.2). The peer is `None`
-/// when neither the transport nor a challenge identified it.
+/// when neither the transport nor a challenge identified it. Whatever a
+/// folder's snapshot holds is at that snapshot's path (§5.10): a rule that
+/// hides some files must hide `path::SNAPSHOTS` too.
 pub type ReadRule = dyn Fn(Option<&PeerKey>, &str) -> bool + Send + Sync;
 
 /// Whether a path is within a Fetch's scope, an application's bytes (§4.3).

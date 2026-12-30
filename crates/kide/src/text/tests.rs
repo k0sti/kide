@@ -172,3 +172,50 @@ fn random_diffs_are_longest_common_subsequences() {
         );
     }
 }
+
+fn marked(o: &str, a: &str, b: &str) -> (String, usize) {
+    let (m, n) = merge3_marked(o.as_bytes(), a.as_bytes(), b.as_bytes()).unwrap();
+    (String::from_utf8(m).unwrap(), n)
+}
+
+#[test]
+fn a_marked_merge_shows_every_clash() {
+    let o = "1\n2\n3\n4\n5\n";
+    assert_eq!(
+        marked(o, "a\n2\n3\n4\n5\n", "1\n2\n3\n4\nb\n"),
+        ("a\n2\n3\n4\nb\n".into(), 0)
+    );
+    let want = "1\n<<<<<<< ours\na\n||||||| base\n2\n=======\nb\n>>>>>>> theirs\n3\n4\n5\n";
+    assert_eq!(
+        marked(o, "1\na\n3\n4\n5\n", "1\nb\n3\n4\n5\n"),
+        (want.into(), 1)
+    );
+    // Changes to neighbouring lines, or lines added at one place, clash too.
+    assert_eq!(marked(o, "1\na\n3\n4\n5\n", "1\n2\nb\n4\n5\n").1, 1);
+    assert_eq!(marked("", "a\n", "b\n").1, 1);
+    assert_eq!(marked(o, "1\n5\n", "1\n2\nx\n4\n5\n").1, 1);
+    assert_eq!(marked(o, "1\na\n", "1\na\n"), ("1\na\n".into(), 0));
+}
+
+#[test]
+fn unified_hunks() {
+    let u =
+        |a: &str, b: &str| String::from_utf8(unified(a.as_bytes(), b.as_bytes()).unwrap()).unwrap();
+    assert_eq!(u("a\n", "a\n"), "");
+    assert_eq!(u("", "a\n"), "@@ -0,0 +1,1 @@\n+a\n");
+    assert_eq!(
+        u("a\nb", "a\nc\n"),
+        "@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+c\n"
+    );
+    let ten: String = (0..20).map(|i| format!("{i}\n")).collect();
+    let two = ten.replace("4\n5\n", "4\nx\n5\n").replacen("17\n", "", 1);
+    let d = u(&ten, &two);
+    assert!(
+        d.starts_with("@@ -3,6 +3,7 @@\n 2\n 3\n 4\n+x\n 5\n"),
+        "{d}"
+    );
+    assert_eq!(d.matches("@@ -").count(), 2, "{d}");
+    // One hunk when the context meets.
+    let near = ten.replace("4\n5\n", "4\nx\n5\n").replacen("10\n", "", 1);
+    assert_eq!(u(&ten, &near).matches("@@ -").count(), 1);
+}

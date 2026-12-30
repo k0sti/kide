@@ -41,6 +41,29 @@ pub fn check_path(p: &str) -> Result<()> {
     Ok(())
 }
 
+/// Where a folder's snapshots are in its manifest (§5.10): below a name no
+/// file can have, so they are never on disk.
+pub const SNAPSHOTS: &str = ".kide/snapshots/";
+
+/// The manifest path of the snapshot `id`.
+pub fn snapshot_path(id: &Hash) -> String {
+    format!("{SNAPSHOTS}{id}")
+}
+
+/// The snapshot a manifest path names, if it is a snapshot's.
+pub fn snapshot_id(path: &str) -> Option<Hash> {
+    let id = Hash::from_hex(path.strip_prefix(SNAPSHOTS)?).ok()?;
+    (snapshot_path(&id) == path).then_some(id)
+}
+
+/// Checks the path of a manifest entry: a file's or a snapshot's.
+pub fn check_entry_path(p: &str) -> Result<()> {
+    match snapshot_id(p) {
+        Some(_) => Ok(()),
+        None => check_path(p),
+    }
+}
+
 /// Whether the path names an empty directory.
 pub fn is_dir_path(p: &str) -> bool {
     p.ends_with('/')
@@ -238,6 +261,26 @@ mod tests {
         let deep = format!("{}f", "d/".repeat(2040));
         assert!(check_path(&deep).is_ok());
         assert!(check_path(&conflict_path(&deep, &x)).is_err());
+    }
+
+    #[test]
+    fn only_a_snapshot_has_a_path_below_the_reserved_name() {
+        let id = Hash([0xab; 32]);
+        let path = snapshot_path(&id);
+        assert_eq!(snapshot_id(&path), Some(id));
+        assert!(check_entry_path(&path).is_ok() && check_path(&path).is_err());
+        for p in [
+            ".kide/snapshots/".to_string(),
+            ".kide/snapshots/ab".into(),
+            path.to_uppercase(),
+            path.replace("ab", "AB"),
+            format!("{path}/"),
+            format!("x/{path}/y"),
+        ] {
+            assert_eq!(snapshot_id(&p), None, "{p}");
+        }
+        assert!(check_entry_path(".kide/snapshots/ab").is_err());
+        assert!(check_entry_path("a").is_ok());
     }
 
     #[test]

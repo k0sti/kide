@@ -250,7 +250,7 @@ fn kinds() {
         Some(Kind::Directory)
     );
     assert_eq!(Kind::of(&Record::tombstone(vec![h(b"p")])).unwrap(), None);
-    for bad in [&[][..], &[4], &[0, 0]] {
+    for bad in [&[][..], &[5], &[0, 0]] {
         assert!(Kind::of(&r(bad)).is_err(), "{bad:?}");
     }
 }
