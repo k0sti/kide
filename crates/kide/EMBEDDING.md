@@ -207,7 +207,15 @@ repository starts at format 8; old development commits require their archived
 source. Do not add a legacy dependency to the current library.
 
 Format 9 adds snapshots and keeps every format-8 object as it is, so records
-written as below are format-9 records too.
+written as below are format-9 records too. A format-8 folder has no snapshots,
+and `HEAD`, `index`, `roots`, `feed`, `config` and the object store are the same
+in both. So its application converts it by replacing the line `8` in
+`.kide/format` with `9`, durably, while no other program has the folder open and
+after checking that it was `8`; then `Folder::open`, `load::validate_manifest`
+and `folder::verify` check it. Unsynced edits stay as they are. This holds only
+from 8 to 9. A format-8 program must not write to the folder again, and peers of
+the two formats refuse each other, so all of a folder's devices change together
+or wait. Kide itself has no command for this.
 
 The converter's contract is:
 
