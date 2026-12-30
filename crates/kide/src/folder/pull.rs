@@ -5,6 +5,7 @@
 
 use super::Folder;
 use super::apply::{ApplyReport, apply};
+use super::closed::closed;
 use super::config::Mode;
 use super::index::Index;
 use super::net::Manifests;
@@ -127,7 +128,9 @@ pub fn pull(folder: &mut Folder, with: Pulling, peer: &str) -> Result<PullReport
         )
     };
     match run(folder, &mut *session, &mut r) {
-        Err(e) if damage(folder, &e) => {
+        // Once the fetch is done, what is missing was taken for stored (§4.1).
+        Err(e) if damage(folder, &e) || (absent(&e) && r.fetch.is_some()) => {
+            log!("{e}: fetching all that is absent");
             repair(folder, &mut *session, &[folder.head, remote])?;
             run(folder, &mut *session, &mut r)?;
         }
@@ -138,6 +141,10 @@ pub fn pull(folder: &mut Folder, with: Pulling, peer: &str) -> Result<PullReport
         log!("pull from {peer}: Bye after applying: {e}"); // the pull is done
     }
     Ok(r)
+}
+
+fn absent(e: &Error) -> bool {
+    matches!(e, Error::NotFound(_))
 }
 
 /// Whether `e` comes from an object the store dropped as corrupt.
@@ -182,22 +189,16 @@ fn merge(
     if let Some(review) = review {
         review(&mut p, &folder.index)?;
     }
-    match whole_snapshots(folder, &p) {
-        Err(Error::NotFound(id)) if !folder.damaged() => {
-            log!("{id} is missing below a snapshot: fetching all that is absent");
-            repair(folder, session, &[r.remote])?;
-            whole_snapshots(folder, &p)?;
-        }
-        done => done?,
-    }
+    closed(folder, &p)?;
+    whole_snapshots(folder, &p)?;
     r.decided = p.decided;
     r.merged = p.merged.clone();
     r.apply = apply(folder, ws, &p)?;
     Ok(())
 }
 
-/// Checks every snapshot the plan brings (§5.10): the fetch takes an object
-/// for whole that the store holds as a file's content only.
+/// Checks every snapshot the plan brings (§5.10): valid, and its files as
+/// long as its tree says.
 fn whole_snapshots(folder: &Folder, p: &Plan) -> Result<()> {
     let mut whole = Whole::new(&*folder.store);
     for (path, target) in p.changes(&folder.index) {

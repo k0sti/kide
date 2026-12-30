@@ -1156,6 +1156,29 @@ impl KideSpaces {
         self.ingest_device_opts(bytes, true).map(|(id, _)| id)
     }
 
+    /// Ingests signed records of device lists, such as `export_devices` gives,
+    /// in any order. Takes none if one is not valid by itself; else all that
+    /// fit their lists, and fails with the first that does not.
+    pub fn ingest_devices<B: AsRef<[u8]>>(
+        &self,
+        records: impl IntoIterator<Item = B>,
+    ) -> Result<()> {
+        let mut all = Vec::new();
+        for b in records {
+            let r = DeviceRecord::decode_verified(b.as_ref())?;
+            all.push((r.seq, h(b.as_ref()), r));
+        }
+        all.sort_by_key(|(seq, id, _)| (*seq, *id)); // each after its previous
+        let mut reg = self.write_reg();
+        let mut done = Ok(());
+        for (_, id, r) in all {
+            done = done.and(reg.devices.insert(id, r).map(drop));
+        }
+        self.retry_waiting(&mut reg);
+        self.persist_all(&mut reg)?;
+        done
+    }
+
     /// The record's id, and whether it is new.
     pub(crate) fn ingest_device_opts(&self, bytes: &[u8], persist: bool) -> Result<(Hash, bool)> {
         let r = DeviceRecord::decode_verified(bytes)?;

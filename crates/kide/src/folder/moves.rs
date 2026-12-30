@@ -1,6 +1,7 @@
 //! Explicit in-space moves (§5.2): one disk rename and one published HEAD.
 use super::{
     Folder,
+    closed::needs,
     index::{Entry, Index},
 };
 use crate::error::{Error, Result, invalid};
@@ -140,9 +141,19 @@ fn prepare(folder: &Folder, ws: &dyn Workspace, from: &str, to: &str) -> Result<
             return invalid("move destination has live history");
         }
         let mut record = load::record(store, &e.version)?;
-        let mut parents = vec![e.version];
+        let source = match needs(folder, [(dest.as_str(), e.version)].into_iter()) {
+            Err(Error::NotFound(_)) => {
+                // Text needs all its earlier contents, which this path did
+                // not keep: its history begins anew.
+                record.parents.clear();
+                record.change.clear();
+                store.put(&record.encode()?)?
+            }
+            done => done.map(|()| e.version)?,
+        };
+        let mut parents = vec![source];
         if let Some(old) = previous {
-            parents = vec![non_merge(store, e.version)?, non_merge(store, old.version)?];
+            parents = vec![non_merge(store, source)?, non_merge(store, old.version)?];
             parents.sort();
             parents.dedup();
         }

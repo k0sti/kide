@@ -195,13 +195,8 @@ pub fn parents_of(sp: &KideSpaces, s: &SpaceId, next: &mut dyn FnMut(usize) -> u
 
 pub fn copy_devices(from: &KideSpaces, to: &KideSpaces) {
     for n in 1..9 {
-        let mut left: Vec<_> = from
-            .export_devices(&signer(n).public_key())
-            .into_values()
-            .collect();
-        while !left.is_empty() {
-            left.retain(|e| to.ingest_device(e).is_err());
-        }
+        let list = from.export_devices(&signer(n).public_key());
+        to.ingest_devices(list.into_values()).unwrap();
     }
 }
 

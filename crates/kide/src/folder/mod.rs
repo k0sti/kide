@@ -6,6 +6,7 @@
 
 pub mod apply;
 pub mod checkout;
+mod closed;
 pub mod compare;
 pub mod config;
 pub mod feed;

@@ -3,6 +3,7 @@
 use super::tests::{Fx, SOON};
 use super::*;
 use crate::change::Rescan;
+use crate::error::Error;
 use crate::folder::gc::gc;
 use crate::folder::net::served;
 use crate::folder::pull::{Pulling, pull};
@@ -383,4 +384,115 @@ fn a_disputed_empty_directory_stays_disputed() {
         let m = merge(&*f.store, &fx.set(), &a, &b).unwrap();
         assert!(!m.conflicts.is_empty());
     }
+}
+
+/// 16 snapshots in each layer follow all of the layer before.
+#[test]
+fn a_tangled_history_is_refused_soon() {
+    if !crate::conformance::full_tests() {
+        return; // some seconds of merging
+    }
+    let fx = Fx::new();
+    let mut r = Request::new(&fx.share).unwrap();
+    let mut layer: Vec<Hash> = Vec::new();
+    let mut time = 0;
+    for i in 0..80 {
+        let wide = if i == 79 { 2 } else { 16 };
+        let mut next = Vec::new();
+        for _ in 0..wide {
+            time += 1;
+            let e = TreeEntry {
+                path: "f".into(),
+                kind: Kind::Regular,
+                root: write_content(&[time as u8], &mut |id, b| r.store().put_known(id, b))
+                    .unwrap()
+                    .id,
+                size: 1,
+            };
+            let mut put = |id: &Hash, b: &[u8]| r.store().put_known(id, b);
+            let s = Snapshot {
+                parents: layer.clone(),
+                time,
+                ..bare(build_tree(&[e], &mut put).unwrap().id)
+            };
+            next.push(r.add(&s).unwrap());
+        }
+        layer = next;
+    }
+    assert_eq!(submit(r, SOON).unwrap(), Reply::Done);
+    let m = merge(&*fx.folder().store, &fx.set(), &layer[0], &layer[1]);
+    assert!(matches!(m, Err(Error::Invalid(_))));
+}
+
+/// A file holds the record that a file's history has, or the manifest's root
+/// node, without what these link to.
+#[test]
+fn a_pull_brings_what_the_store_has_only_as_files() {
+    let cases = [
+        ("bin.png", 0),
+        ("bin.png", 1),
+        ("note.md", 0),
+        ("note.md", 1),
+    ];
+    for (name, known) in cases {
+        for root in [false, true] {
+            let (a, b) = (Fx::new(), Fx::new());
+            let mut to = Folder::open(&b.share).unwrap();
+            let mut f = Folder::open(&a.share).unwrap();
+            let ws = f.workspace();
+            let mut versions = Vec::new();
+            for i in 0..4 {
+                if i == known {
+                    drop(f);
+                    pull_from(&a, &mut to).unwrap();
+                    f = Folder::open(&a.share).unwrap();
+                }
+                fs::write(a.share.join(name), format!("{i}{}", "x".repeat(i))).unwrap();
+                scan(&mut f, &ws, &mut Rescan, &Platform::LINUX).unwrap();
+                versions.push(f.index.0[name].version);
+            }
+            let look = if root { f.head } else { versions[2] };
+            fs::write(b.share.join("look.png"), f.store.get(&look).unwrap()).unwrap();
+            drop(f);
+            pull_from(&a, &mut to).unwrap();
+            gc(&to, now_secs()).unwrap();
+            for v in versions {
+                assert!(to.store.has(&v).unwrap(), "{name} {known} {root}");
+            }
+        }
+    }
+}
+
+/// A path that holds no text keeps no earlier contents, but a note does.
+#[test]
+fn a_binary_moved_to_a_note_leaves_its_history_behind() {
+    let (a, b) = (Fx::new(), Fx::new());
+    let mut f = Folder::open(&a.share).unwrap();
+    f.config.keep_days = 0;
+    let ws = f.workspace();
+    for i in 0..3 {
+        fs::write(a.share.join("x.png"), format!("{i}{}", "x".repeat(i))).unwrap();
+        scan(&mut f, &ws, &mut Rescan, &Platform::LINUX).unwrap();
+    }
+    gc(&f, now_secs() + 1).unwrap();
+    let old = f.index.0["x.png"].version;
+    crate::folder::moves::move_path(&mut f, &ws, "x.png", "x.md").unwrap();
+    gc(&f, now_secs() + 1).unwrap();
+    let r = crate::load::record(&*f.store, &f.index.0["x.md"].version).unwrap();
+    assert!(r.parents.len() == 1 && r.parents[0] != old && !r.change.is_empty());
+    let gone = crate::load::record(&*f.store, &f.index.0["x.png"].version).unwrap();
+    assert_eq!(gone.parents, [old]);
+    // With all there, or to another binary's path, the lineage stays.
+    fs::write(a.share.join("y.png"), "y").unwrap();
+    scan(&mut f, &ws, &mut Rescan, &Platform::LINUX).unwrap();
+    for (from, to) in [("y.png", "z.png"), ("z.png", "z.md")] {
+        let old = f.index.0[from].version;
+        crate::folder::moves::move_path(&mut f, &ws, from, to).unwrap();
+        let r = crate::load::record(&*f.store, &f.index.0[to].version).unwrap();
+        assert_eq!(r.parents, [old]);
+    }
+    drop(f);
+    let mut to = Folder::open(&b.share).unwrap();
+    pull_from(&a, &mut to).unwrap();
+    gc(&to, now_secs()).unwrap();
 }

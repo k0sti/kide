@@ -43,15 +43,20 @@ impl Profile for Manifests {
         Ok(entries
             .map(|e| Link {
                 id: e.version,
-                want: Want::Record(match may_be_text(&e.path) {
-                    _ if snapshot_id(&e.path).is_some() => Content::Objects,
-                    true => Content::Full,
-                    false => Content::Bytes,
-                }),
+                want: want(&e.path),
                 label: Some(e.path),
             })
             .collect())
     }
+}
+
+/// How the version at `path` is wanted.
+pub(super) fn want(path: &str) -> Want {
+    Want::Record(match may_be_text(path) {
+        _ if snapshot_id(path).is_some() => Content::Objects,
+        true => Content::Full,
+        false => Content::Bytes,
+    })
 }
 
 /// A folder served at the root `head` gives, pushing with its profile.

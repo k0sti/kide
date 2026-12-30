@@ -298,18 +298,31 @@ fn a_device_claimed_by_two_people_or_on_a_fork_does_not_count() {
     let c = signer(5);
     let (p, q) = (KideSpaces::new(), KideSpaces::new());
     let first = device(&p, &c, 30, DeviceScope::Write);
-    for bytes in p.export_devices(&c.public_key()).values() {
-        q.ingest_device(bytes).unwrap();
-    }
+    q.ingest_devices(p.export_devices(&c.public_key()).values())
+        .unwrap();
     let second = device(&p, &c, 31, DeviceScope::Write);
     let third = device(&q, &c, 32, DeviceScope::Write);
     for from in [&p, &q] {
-        let list = from.export_devices(&c.public_key()).into_values();
-        let mut left: Vec<Vec<u8>> = list.collect();
-        for _ in 0..3 {
-            left.retain(|b| sp.ingest_device(b).is_err());
+        let list = from.export_devices(&c.public_key());
+        sp.ingest_devices(list.values()).unwrap();
+        assert_eq!(sp.ingest_devices(list.values()), Ok(()), "again");
+        // A gap in one list holds up no other.
+        let (x, y) = (signer(40), signer(41));
+        let other = KideSpaces::new();
+        for (n, person) in [(42, &x), (43, &x), (44, &y), (45, &y)] {
+            device(&other, person, n, DeviceScope::Write);
         }
-        assert!(left.is_empty());
+        let xs = other.export_devices(&x.public_key());
+        let mut all: Vec<_> = other
+            .export_devices(&y.public_key())
+            .into_values()
+            .collect();
+        let alone = KideSpaces::new();
+        all.retain(|b| alone.ingest_device(b).is_err());
+        all.extend(xs.values().cloned());
+        let to = KideSpaces::new();
+        assert!(to.ingest_devices(&all).is_err());
+        assert_eq!(to.export_devices(&x.public_key()), xs);
     }
     sp.apply_rule(&g, 9, add(&c, Role::Editor), &a).unwrap();
     assert_eq!(level(&sp, &g, &first), Level::Edit);

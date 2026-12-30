@@ -68,6 +68,22 @@ impl From<Want> for Kind {
 }
 
 impl Kind {
+    /// Whether a record wanted as `self` has all it needs as `other`.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn covers(self, other: Kind) -> bool {
+        match (self, other) {
+            (
+                Kind::Record { content, deep, .. },
+                Kind::Record {
+                    content: c,
+                    deep: d,
+                    ..
+                },
+            ) => (c.is_none() || c == content) && (deep || !d),
+            _ => self == other,
+        }
+    }
+
     /// A chunk of a version's content: it links to nothing, so a walk that
     /// only marks need not read it.
     pub(crate) fn is_leaf(self) -> bool {

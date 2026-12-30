@@ -18,6 +18,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 const MAX_TEXT: u64 = 16 << 20;
 /// How many levels of common ancestors are merged with one another.
 const MAX_DEPTH: usize = 500;
+/// How many times ancestors are merged for one merge.
+const MAX_MERGES: usize = 1000;
 
 /// A path both sides changed in ways that do not combine. The merge keeps
 /// something there; a person or an agent decides.
@@ -75,6 +77,7 @@ pub fn merge(
         content: HashMap::new(),
         known: HashMap::new(),
         depth: 0,
+        merges: 0,
     };
     let (a, b) = ([*ours].into(), [*theirs].into());
     let bases = set.bases(&a, &b);
@@ -97,6 +100,7 @@ struct Merger<'a> {
     /// The files of the snapshots merged so far, by which they are.
     known: HashMap<BTreeSet<Hash>, Files>,
     depth: usize,
+    merges: usize,
 }
 
 impl Merger<'_> {
@@ -111,8 +115,9 @@ impl Merger<'_> {
         if let Some(f) = self.known.get(ids) {
             return Ok(f.clone());
         }
+        let often = "the two histories cross too often to be merged";
         if self.depth == MAX_DEPTH {
-            return invalid("the two histories cross too often to be merged");
+            return invalid(often);
         }
         self.depth += 1;
         let mut rest = ids.iter();
@@ -125,6 +130,10 @@ impl Merger<'_> {
             None => Files::new(),
         };
         for id in rest {
+            self.merges += 1;
+            if self.merges > MAX_MERGES {
+                return invalid(often);
+            }
             let one = [*id].into();
             let base = self.files(&self.set.bases(&done, &one))?;
             let next = self.files(&one)?;
