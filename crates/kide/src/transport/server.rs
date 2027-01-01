@@ -418,6 +418,31 @@ mod tests {
     }
 
     #[test]
+    fn supplied_stream_binds_the_actual_tcp_endpoints() {
+        let served = sample_served(&[], Hash([5; 32]), VERSION);
+        let at = |_| vec![secret(2).public()];
+        let scope = Hash([7; 32]);
+        let server =
+            Server::mutual_scoped(loopback(), Box::new(at), secret(1), served, scope).unwrap();
+        let mut net = client(2, 1);
+        net.scope = Some(scope);
+        let hello = |swap| {
+            let stream = TcpStream::connect(server.addr()).unwrap();
+            prepare(&stream, TIMEOUT).unwrap();
+            let local = stream.local_addr().unwrap();
+            let remote = stream.peer_addr().unwrap();
+            let (a, b) = if swap {
+                (remote, local)
+            } else {
+                (local, remote)
+            };
+            net.on_stream(stream, a, b).unwrap().hello(&Hash::ZERO)
+        };
+        assert_eq!(hello(false).unwrap(), Hash([5; 32]));
+        assert!(matches!(hello(true), Err(Error::Invalid(_))));
+    }
+
+    #[test]
     fn mutual_scope_rejects_another_folder_on_a_reused_port() {
         let served = sample_served(&[], Hash([5; 32]), VERSION);
         let at = |_| vec![secret(2).public()];

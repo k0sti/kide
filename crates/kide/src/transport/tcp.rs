@@ -64,9 +64,23 @@ pub struct Mutual {
 }
 
 impl Mutual {
-    fn client(&self, stream: &TcpStream) -> Result<Client> {
-        let (mine, theirs) = (stream.local_addr(), stream.peer_addr());
-        let name = ends(mine.map_err(net_err)?, theirs.map_err(net_err)?, self.scope);
+    /// Open a pull session over an application-owned TCP stack (§4.2).
+    /// The caller supplies the stack's actual endpoints and enforces the
+    /// read and write deadlines. Never take either address from the peer.
+    pub fn on_stream<S: std::io::Read + std::io::Write + Send + 'static>(
+        &self,
+        stream: S,
+        local: SocketAddr,
+        remote: SocketAddr,
+    ) -> Result<Box<dyn Session>> {
+        Ok(Box::new(Blocking::with(
+            stream,
+            self.client(local, remote)?,
+        )))
+    }
+
+    fn client(&self, local: SocketAddr, remote: SocketAddr) -> Result<Client> {
+        let name = ends(local, remote, self.scope);
         Ok(Client::with_key(self.key.clone(), &name).expecting(self.server, nonce()?))
     }
 }
@@ -74,13 +88,17 @@ impl Mutual {
 impl Transport for Mutual {
     fn connect(&self, peer: &str) -> Result<Box<dyn Session>> {
         let stream = self.tcp.open(peer)?;
-        let client = self.client(&stream)?;
-        Ok(Box::new(Blocking::with(stream, client)))
+        let local = stream.local_addr().map_err(net_err)?;
+        let remote = stream.peer_addr().map_err(net_err)?;
+        self.on_stream(stream, local, remote)
     }
 
     fn live(&self, peer: &str, events: LiveEvents) -> Result<Arc<dyn Live>> {
         let stream = self.tcp.open(peer)?;
-        let client = self.client(&stream)?;
+        let client = self.client(
+            stream.local_addr().map_err(net_err)?,
+            stream.peer_addr().map_err(net_err)?,
+        )?;
         let reader = stream.try_clone().map_err(net_err)?;
         let close = closer(&stream)?;
         connect(reader, stream, client, close, events, PING)
