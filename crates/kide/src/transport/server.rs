@@ -83,7 +83,8 @@ impl Server {
     /// must prove one of the keys `at` allows at its source address, asked
     /// anew each time, and the server proves `key`. Sets `served`'s
     /// admission and proof. `at` runs on the connection's own thread, on
-    /// connecting and again once a key is proved.
+    /// connecting, once a key is proved and before sending each Object or
+    /// Children frame. A withdrawn key ends the pull.
     pub fn mutual(
         listen: SocketAddr,
         at: Box<KeysAt>,
@@ -433,6 +434,34 @@ mod tests {
         assert_eq!(hello(Some(scope)).unwrap(), Hash([5; 32]));
         assert!(matches!(hello(Some(Hash::ZERO)), Err(Error::Invalid(_))));
         assert!(matches!(hello(None), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn mutual_revocation_stops_an_established_pull() {
+        let data = b"one".to_vec();
+        let id = crate::hash::h(&data);
+        let served = sample_served(&[data], id, VERSION);
+        let allowed = Arc::new(AtomicBool::new(true));
+        let grant = allowed.clone();
+        let key = secret(2).public();
+        let at = move |_| {
+            if grant.load(Ordering::SeqCst) {
+                vec![key]
+            } else {
+                Vec::new()
+            }
+        };
+        let scope = Hash([7; 32]);
+        let server =
+            Server::mutual_scoped(loopback(), Box::new(at), secret(1), served, scope).unwrap();
+        let mut net = client(2, 1);
+        net.scope = Some(scope);
+        let mut session = net.connect(&server.addr().to_string()).unwrap();
+        assert_eq!(session.hello(&Hash::ZERO).unwrap(), id);
+        assert!(session.get(&[id]).unwrap()[0].is_ok());
+        allowed.store(false, Ordering::SeqCst);
+        let next = session.get(&[id]).and_then(|mut replies| replies.remove(0));
+        assert!(matches!(next, Err(Error::Unavailable(_))), "{next:?}");
     }
 
     #[test]

@@ -103,10 +103,7 @@ pub fn pull_from(
     {
         return Err(e.clone());
     }
-    let begin = std::time::Instant::now();
-    let mut session = with.transport.connect(peer)?;
-    let remote = session.hello(&folder.head)?;
-    quality.hello(begin.elapsed());
+    let (mut session, remote) = quality.connect(with.transport, peer, &folder.head)?;
     let mut r = PullReport {
         scan: match scanned {
             Ok(s) => s,

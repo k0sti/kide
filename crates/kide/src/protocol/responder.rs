@@ -190,6 +190,18 @@ impl Responder {
             Reply::End => Msg::End,
             Reply::Msg(m) => m,
         };
+        // Mutual authentication can carry a revocable grant. Path grants
+        // are cached, so check the device even for an already granted id
+        // and for each object of a long push.
+        if matches!(msg, Msg::Object(..) | Msg::Children(..))
+            && self.served.proof.is_some()
+            && let (Some(a), Some(key)) = (&self.served.admission, &self.peer)
+            && !(a.admits)(key)
+        {
+            self.phase = Phase::Done;
+            self.replies.clear();
+            return Err(Error::Invalid("device no longer admitted".into()));
+        }
         encode(&msg).map(Some)
     }
 

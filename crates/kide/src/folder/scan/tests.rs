@@ -411,7 +411,10 @@ fn checkout_reproduces_the_folder_and_it_verifies() {
     let out = TempDir::new("checkout");
     let ws = PlainFolder::new(out.path());
     assert_eq!(checkout(&*fx.folder.store, &head, &ws).unwrap(), 16);
-    let (mut want, got) = (fx.ws.list().unwrap(), ws.list().unwrap());
+    let (mut want, mut got) = (fx.ws.list().unwrap(), ws.list().unwrap());
+    // Directory enumeration order can depend on the order of creation.
+    want.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    got.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     want.retain(|(p, _)| !p.starts_with(".kide"));
     assert_eq!(want.len(), got.len());
     for ((p, a), (q, b)) in want.iter().zip(&got) {

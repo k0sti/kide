@@ -1265,3 +1265,51 @@ fn adaptive_download_only_uses_mirrors_with_the_selected_root() {
         }
     }
 }
+
+#[test]
+fn adaptive_download_learns_from_a_single_source() {
+    use super::sources::Quality;
+    let mut src = Source::new(0);
+    src.write("large.bin", &Rng::new(8).bytes(128 * 1024));
+    src.scan();
+    let root = src.folder.head;
+    let target = Target::new();
+    let q = Quality::measured(std::time::Duration::from_millis(1), 1, 0.0);
+    let initial = q.estimate(1 << 20);
+    let walk = Walk::new(&target.store, &target.staging, &Manifests, &root);
+    super::sources::fetch(&mut *src.session(), &q, &[], walk, &[]).unwrap();
+    target.assert_holds(&root);
+    assert!(q.estimate(1 << 20) < initial);
+}
+
+#[test]
+fn adaptive_download_penalizes_a_broken_single_source() {
+    let src = Source::new(1);
+    let target = Target::new();
+    let q = super::sources::Quality::default();
+    let initial = q.estimate(1024);
+    let walk = Walk::new(&target.store, &target.staging, &Manifests, &src.folder.head);
+    let mut broken = Wrap::new(src.session());
+    broken.left = 0;
+    let result = super::sources::fetch(&mut broken, &q, &[], walk, &[]);
+    assert!(matches!(result, Err(Error::Unavailable(_))));
+    assert!(q.estimate(1024) > initial);
+    target.assert_unchanged();
+}
+
+#[test]
+fn adaptive_download_retains_outage_across_batches() {
+    use super::sources::{Lane, Quality, retrieve};
+    let src = Source::new(1);
+    let mut broken = Wrap::new(src.session());
+    broken.left = 0;
+    let mut available = Wrap::new(src.session());
+    let mut lanes = [
+        Lane::new(&mut broken, Quality::default()),
+        Lane::new(&mut available, Quality::default()),
+    ];
+    let got = retrieve(&mut lanes, &[src.folder.head], &[1024]).unwrap();
+    assert!(got[0].is_ok());
+    let got = retrieve(&mut lanes, &[Hash::ZERO], &[1024]).unwrap();
+    assert!(matches!(&got[0], Err(Error::Unavailable(msg)) if msg == "broken"));
+}
