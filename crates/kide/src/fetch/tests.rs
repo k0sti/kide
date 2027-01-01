@@ -1145,3 +1145,123 @@ fn a_fetch_succeeds_exactly_if_all_is_to_be_had() {
     }
     assert!(whole > 30 && failed > 5, "{whole} {failed}");
 }
+
+#[test]
+fn adaptive_download_retries_only_missing_objects_and_keeps_order() {
+    use super::sources::{Lane, Quality, retrieve};
+    let src = Source::new(4);
+    let ids = src.folder.store.ids().unwrap();
+    let mut fast = Wrap::new(src.session());
+    fast.left = 1;
+    let mut other = Wrap::new(src.session());
+    let mut lanes = [
+        Lane::new(&mut fast, Quality::default()),
+        Lane::new(&mut other, Quality::default()),
+    ];
+    let got = retrieve(&mut lanes, &ids, &vec![4096; ids.len()]).unwrap();
+    for (id, value) in ids.iter().zip(got) {
+        assert_eq!(h(&value.unwrap()), *id);
+    }
+    let first = fast.gets.lock().unwrap();
+    let second = other.gets.lock().unwrap();
+    assert!(first.len() > 1 && !second.contains(&first[0]));
+    assert_eq!(second.len(), ids.len() - 1);
+}
+
+#[test]
+fn adaptive_download_fetches_a_whole_file_from_both_sources() {
+    use super::sources::{Lane, Quality, download};
+    let mut src = Source::new(0);
+    src.write("large.bin", &Rng::new(7).bytes(512 * 1024));
+    src.scan();
+    let target = Target::new();
+    let mut a = Wrap::new(src.session());
+    let mut b = Wrap::new(src.session());
+    let mut lanes = [
+        Lane::new(&mut a, Quality::default()),
+        Lane::new(&mut b, Quality::default()),
+    ];
+    let root = src.folder.head;
+    let walk = Walk::new(&target.store, &target.staging, &Manifests, &root);
+    download(&mut lanes, walk, &[]).unwrap();
+    target.assert_holds(&root);
+    let a = a.gets.lock().unwrap();
+    let b = b.gets.lock().unwrap();
+    assert!(!a.is_empty() && !b.is_empty());
+    assert!(a.iter().all(|id| !b.contains(id)));
+}
+
+#[test]
+fn adaptive_download_accounts_for_latency_bandwidth_and_loss() {
+    use super::sources::Quality;
+    use std::time::Duration;
+    let local = Quality::measured(Duration::from_millis(1), 100_000, 0.0);
+    let far = Quality::measured(Duration::from_millis(50), 10_000_000, 0.0);
+    let lossy = Quality::measured(Duration::from_millis(1), 100_000, 0.9);
+    assert!(local.estimate(1024) < far.estimate(1024));
+    assert!(local.estimate(1 << 20) > far.estimate(1 << 20));
+    assert!(lossy.estimate(1024) > far.estimate(1024));
+}
+
+#[test]
+fn adaptive_download_distinguishes_absence_outage_and_corruption() {
+    use super::sources::{Lane, Quality, retrieve};
+    let src = Source::new(1);
+    let id = src.folder.head;
+    for fault in 0..4 {
+        let mut a = Wrap::new(src.session());
+        let mut b = Wrap::new(src.session());
+        a.tamper = match fault {
+            0 | 1 => |_, id, r| *r = Err(Error::NotFound(*id)),
+            2 => |_, _, r| *r = Err(Error::Unavailable("down".into())),
+            _ => |_, _, r| *r = Ok(vec![0]),
+        };
+        if fault != 0 {
+            b.tamper = |_, id, r| *r = Err(Error::NotFound(*id));
+        }
+        let mut lanes = [
+            Lane::new(&mut a, Quality::default()),
+            Lane::new(&mut b, Quality::default()),
+        ];
+        let r = retrieve(&mut lanes, &[id], &[1024]).and_then(|mut items| items.remove(0));
+        match fault {
+            0 => assert_eq!(h(&r.unwrap()), id),
+            1 => assert!(matches!(r,Err(Error::NotFound(x)) if x==id)),
+            2 => assert!(matches!(r, Err(Error::Unavailable(_)))),
+            _ => assert!(matches!(r,Err(Error::Corrupt(x)) if x==id)),
+        }
+    }
+}
+
+#[test]
+fn adaptive_download_only_uses_mirrors_with_the_selected_root() {
+    use super::sources::{Quality, Source as Mirror};
+    let src = Source::new(2);
+    let net = Arc::new(InProcess::default());
+    net.register(
+        "different",
+        Served::new(Arc::new(MemStore::new()), || Hash::ZERO),
+    );
+    net.register("same", src.served());
+    for name in ["different", "same", "offline"] {
+        let target = Target::new();
+        let mut origin = Wrap::new(src.session());
+        origin.left = 0;
+        let mirror = Mirror {
+            transport: net.clone(),
+            peer: name.into(),
+            quality: Quality::default(),
+        };
+        let root = src.folder.head;
+        let w = Walk::new(&target.store, &target.staging, &Manifests, &root);
+        let q = Quality::measured(std::time::Duration::from_millis(150), 500_000, 0.);
+        let result = super::sources::fetch(&mut origin, &q, &[mirror], w, &[]);
+        if name == "same" {
+            result.unwrap();
+            target.assert_holds(&root);
+        } else {
+            assert!(matches!(result, Err(Error::Unavailable(_))));
+            target.assert_unchanged();
+        }
+    }
+}

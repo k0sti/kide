@@ -7,6 +7,7 @@ use super::live::{Close, PING, connect};
 use super::{net_err, nonce};
 use crate::auth::{PeerKey, Secret};
 use crate::error::{Error, Result};
+use crate::hash::Hash;
 use crate::iface::{Live, LiveEvents, Session, Transport};
 use crate::protocol::Client;
 use std::net::{Shutdown, SocketAddr, TcpStream};
@@ -58,12 +59,14 @@ pub struct Mutual {
     pub tcp: Tcp,
     pub key: Arc<Secret>,
     pub server: PeerKey,
+    /// A shared application context bound to both proofs, e.g. a folder id.
+    pub scope: Option<Hash>,
 }
 
 impl Mutual {
     fn client(&self, stream: &TcpStream) -> Result<Client> {
         let (mine, theirs) = (stream.local_addr(), stream.peer_addr());
-        let name = ends(mine.map_err(net_err)?, theirs.map_err(net_err)?);
+        let name = ends(mine.map_err(net_err)?, theirs.map_err(net_err)?, self.scope);
         Ok(Client::with_key(self.key.clone(), &name).expecting(self.server, nonce()?))
     }
 }
@@ -87,9 +90,13 @@ impl Transport for Mutual {
 /// What both ends sign as the server's name where only the machines are known
 /// (§4.2): the client's address and port, and the server's. No two open
 /// connections share them, so neither proof serves on another connection.
-pub(super) fn ends(client: SocketAddr, server: SocketAddr) -> String {
+pub(super) fn ends(client: SocketAddr, server: SocketAddr, scope: Option<Hash>) -> String {
     let plain = |a: SocketAddr| SocketAddr::new(a.ip().to_canonical(), a.port());
-    format!("{} {}", plain(client), plain(server))
+    let name = format!("{} {}", plain(client), plain(server));
+    match scope {
+        Some(id) => format!("{name} {id}"),
+        None => name,
+    }
 }
 
 /// Breaks `stream`, from any thread.

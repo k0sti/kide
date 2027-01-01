@@ -14,10 +14,11 @@
 
 use crate::heads::{WAKE_CAPACITY, Wake};
 use kide::error::{Error, Result};
+use kide::fetch::sources::{Quality, Source};
 use kide::folder::Folder;
 use kide::folder::config::Config;
 use kide::folder::gc::gc;
-use kide::folder::pull::{Pulling, pull};
+use kide::folder::pull::{Pulling, pull_from};
 use kide::folder::scan::scan;
 use kide::folder::snapshots::poll;
 use kide::hash::Hash;
@@ -61,7 +62,7 @@ pub struct Daemon<'a> {
     pub ws: &'a dyn Workspace,
     pub source: &'a mut dyn ChangeSource,
     pub resolver: &'a dyn Resolver,
-    pub transport: &'a dyn Transport,
+    pub transport: std::sync::Arc<dyn Transport>,
     pub platform: &'a Platform,
     /// Every device: a name for reports, and the address pulled from.
     pub peers: Vec<(String, String)>,
@@ -146,6 +147,14 @@ pub fn run(folder: &mut Folder, d: Daemon, stop: &AtomicBool) {
         .iter()
         .map(|(name, addr)| Peer::new(name.clone(), addr.clone(), start))
         .collect();
+    let routes: Vec<_> = peers
+        .iter()
+        .map(|p| Source {
+            transport: d.transport.clone(),
+            peer: p.addr.clone(),
+            quality: Quality::default(),
+        })
+        .collect();
     let (mut next_scan, mut next_gc) = (start, start + d.timers.gc);
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
@@ -161,17 +170,27 @@ pub fn run(folder: &mut Folder, d: Daemon, stop: &AtomicBool) {
             Ok(false) => {}
             Err(e) => (d.warn)(&format!("incoming snapshots: {e}")),
         }
-        for p in peers.iter_mut().filter(|p| now >= p.next) {
+        // Preserve wake indices and still reconcile every distinct root.
+        let mut due: Vec<_> = (0..peers.len()).filter(|&i| now >= peers[i].next).collect();
+        due.sort_by_cached_key(|&i| routes[i].quality.estimate(256 << 10).to_bits());
+        for i in due {
+            let mirrors: Vec<_> = routes
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i && peers[*j].backoff.is_none())
+                .map(|(_, route)| route.clone())
+                .collect();
+            let p = &mut peers[i];
             let with = Pulling {
                 ws: d.ws,
                 source: &mut *d.source,
                 resolver: d.resolver,
-                transport: d.transport,
+                transport: &*d.transport,
                 platform: d.platform,
                 review: None,
             };
             let began = Instant::now();
-            let r = pull(folder, with, &p.addr);
+            let r = pull_from(folder, with, &p.addr, &routes[i].quality, &mirrors);
             // A pull scans first, so HEAD may have moved even if it failed.
             (d.publish)(folder.head);
             if let Ok(r) = &r {

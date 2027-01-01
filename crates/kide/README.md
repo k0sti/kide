@@ -109,6 +109,8 @@ transport. Keep `.kide/device.key` and `.kide/tls.key` private. Pinned certifica
 last 14 days: stop, run `kide renew-tls`, exchange the new certificate hash,
 update peers' device lines and restart. See the root README for two machines.
 
+`kide run` and an unrestricted `kide pull` can download from several configured devices at once. Devices with the same root share the missing objects. Small requests favor low latency, while larger batches can use up to four connections according to throughput and recent failures. Each device with independent changes still gets its own pull. Naming a single device contacts only that device. Embedders can use `folder::pull::pull_from` with authorized `fetch::sources::Source` values and reuse each route’s `Quality` between pulls.
+
 **FIPS transport** (optional). Every program on a machine shares its one FIPS node, which encrypts the traffic and proves the machine; Kide proves the device keys itself, at both ends. Write `self = <npub> <node npub>` and `device = <npub> <node npub>`, or the device's key alone where the node uses the same one; keep `.kide/device.key` private. A server accepts only configured devices' keys, each from its own node's address. That address check is sound only if **the host drops packets addressed to its own FIPS address that arrive on any interface other than the FIPS one, loopback included**: otherwise a packet with a forged FIPS source address could arrive over another network. The rule names the one address, not `fd00::/8`, which other networks such as Tailscale also use. With nftables, for an interface `fips0`:
 
 ```

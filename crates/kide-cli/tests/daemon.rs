@@ -54,7 +54,7 @@ fn daemon(
             ws: &ws,
             source: &mut Rescan,
             resolver: &DecisionTable,
-            transport: &Tcp::default(),
+            transport: Arc::new(Tcp::default()),
             platform: &Platform::LINUX,
             peers: vec![(peer.clone(), peer)],
             timers: FAST,
@@ -143,7 +143,7 @@ fn woken_daemon(
                 ws: &ws,
                 source: &mut Rescan,
                 resolver: &DecisionTable,
-                transport: &*transport,
+                transport,
                 platform: &Platform::LINUX,
                 peers: vec![(peer.clone(), peer)],
                 timers: Timers {
@@ -211,7 +211,7 @@ fn a_corrupt_device_is_reported_and_applies_nothing() {
     net.0.register("b", damaged);
     let before = snapshot(&a);
     let (stop, warnings) = (AtomicBool::new(false), Mutex::new(Vec::new()));
-    let transport: &dyn Transport = &net.0;
+    let transport = Arc::new(net.0.clone());
     let d = Daemon {
         ws: &*a.ws,
         source: &mut Rescan,
@@ -258,7 +258,7 @@ fn the_daemon_collects_garbage_between_pulls() {
         ws: &*a.ws,
         source: &mut Rescan,
         resolver: &DecisionTable,
-        transport: &Tcp::default(),
+        transport: Arc::new(Tcp::default()),
         platform: &Platform::LINUX,
         peers: vec![],
         timers: Timers {

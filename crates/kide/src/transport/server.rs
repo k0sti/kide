@@ -10,6 +10,7 @@ use super::net_err;
 use super::tcp::{TIMEOUT, closer, ends, prepare};
 use crate::auth::{PeerKey, Secret};
 use crate::error::{Error, Result};
+use crate::hash::Hash;
 use crate::log;
 use crate::protocol::{Admission, Responder};
 use std::collections::HashMap;
@@ -53,7 +54,7 @@ enum Trust {
     Devices(Vec<(PeerKey, IpAddr)>),
     /// Connections that prove a key allowed at their address, to which the
     /// server proves its own.
-    Keys(Arc<KeysAt>, Arc<Secret>),
+    Keys(Arc<KeysAt>, Arc<Secret>, Option<Hash>),
     /// Every connection, identified by the challenge alone.
     Challenge,
 }
@@ -89,7 +90,20 @@ impl Server {
         key: Arc<Secret>,
         served: Served,
     ) -> Result<Server> {
-        Server::listen(listen, Trust::Keys(Arc::from(at), key), served)
+        Server::listen(listen, Trust::Keys(Arc::from(at), key, None), served)
+    }
+
+    /// Like `mutual`, binding both device proofs to the same application
+    /// context as the client's `Mutual::scope`. A reused port cannot silently
+    /// connect two different folders.
+    pub fn mutual_scoped(
+        listen: SocketAddr,
+        at: Box<KeysAt>,
+        key: Arc<Secret>,
+        served: Served,
+        scope: Hash,
+    ) -> Result<Server> {
+        Server::listen(listen, Trust::Keys(Arc::from(at), key, Some(scope)), served)
     }
 
     /// Listens on `listen` and serves every connection, each identified by
@@ -217,12 +231,13 @@ fn accept_loop(
         let slot = Slot(conns.clone(), n);
         let mut served = served.clone();
         let keys = match trust {
-            Trust::Keys(at, key) => Some((at.clone(), key.clone())),
+            Trust::Keys(at, key, scope) => Some((at.clone(), key.clone(), *scope)),
             _ => None,
         };
         thread::spawn(move || {
             let _slot = slot;
-            let keys = keys.map(|(at, key)| prover(at, key, &stream, from, &mut served));
+            let keys =
+                keys.map(|(at, key, scope)| prover(at, key, &stream, from, &mut served, scope));
             let done = match keys {
                 Some(Ok(false)) => Err(Error::Invalid("no device's address".into())),
                 Some(Err(e)) => Err(e),
@@ -252,12 +267,13 @@ fn prover(
     stream: &TcpStream,
     from: SocketAddr,
     served: &mut Served,
+    scope: Option<Hash>,
 ) -> Result<bool> {
     let ip = from.ip().to_canonical();
     if at(ip).is_empty() {
         return Ok(false);
     }
-    let name = ends(from, stream.local_addr().map_err(net_err)?);
+    let name = ends(from, stream.local_addr().map_err(net_err)?, scope);
     served.proof = Some((key, name.clone()));
     served.admission = Some(Arc::new(Admission {
         names: vec![name],
@@ -385,6 +401,7 @@ mod tests {
             tcp: Tcp::default(),
             key: secret(key),
             server: secret(server).public(),
+            scope: None,
         }
     }
 
@@ -397,6 +414,25 @@ mod tests {
             peer,
             stop: Box::new(move || server.lock().unwrap().stop()),
         }
+    }
+
+    #[test]
+    fn mutual_scope_rejects_another_folder_on_a_reused_port() {
+        let served = sample_served(&[], Hash([5; 32]), VERSION);
+        let at = |_| vec![secret(2).public()];
+        let scope = Hash([7; 32]);
+        let server =
+            Server::mutual_scoped(loopback(), Box::new(at), secret(1), served, scope).unwrap();
+        let hello = |scope| {
+            let mut net = client(2, 1);
+            net.scope = scope;
+            net.connect(&server.addr().to_string())
+                .unwrap()
+                .hello(&Hash::ZERO)
+        };
+        assert_eq!(hello(Some(scope)).unwrap(), Hash([5; 32]));
+        assert!(matches!(hello(Some(Hash::ZERO)), Err(Error::Invalid(_))));
+        assert!(matches!(hello(None), Err(Error::Invalid(_))));
     }
 
     #[test]
@@ -554,7 +590,7 @@ mod tests {
             panic!()
         };
         ok.store(false, Ordering::SeqCst);
-        let name = ends(c.local_addr().unwrap(), s.addr());
+        let name = ends(c.local_addr().unwrap(), s.addr(), None);
         let (key, sig) = (
             secret(2).public(),
             secret(2).answer(&name, &g.challenge).unwrap(),

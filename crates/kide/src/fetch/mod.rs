@@ -18,6 +18,8 @@ use crate::walk::{Child, Data, Kind, children, join};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 mod assumed;
+#[cfg(any(unix, windows))]
+pub mod sources;
 use assumed::Assumed;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -68,7 +70,12 @@ pub fn fetch(
     root: &Hash,
     have: &[Hash],
 ) -> Result<FetchReport> {
-    let mut w = Walk::new(store, staging, profile, root).with_fetch(have.to_vec(), Vec::new());
+    let w = Walk::new(store, staging, profile, root);
+    single(session, w, have)
+}
+
+fn single(session: &mut dyn Session, walk: Walk<'_>, have: &[Hash]) -> Result<FetchReport> {
+    let mut w = walk.with_fetch(have.to_vec(), Vec::new());
     drive(session, &mut w)?;
     if !w.check(have)? {
         w = w.again();
@@ -127,6 +134,8 @@ pub struct Walk<'a> {
     wanted: HashMap<Hash, Vec<(Kind, String)>>,
     /// Level-1 nodes of this layer whose chunks come by GetChildren.
     whole: Vec<(Hash, Node, Data)>,
+    /// Request individual chunks when dividing work among sources.
+    individual: bool,
     /// The chunks of those nodes.
     claimed: HashSet<Hash>,
     /// Requests of this layer not yet handed out.
@@ -203,6 +212,7 @@ impl<'a> Walk<'a> {
             next: vec![first],
             wanted: HashMap::new(),
             whole: Vec::new(),
+            individual: false,
             claimed: HashSet::new(),
             queue: VecDeque::new(),
             open: VecDeque::new(),
@@ -279,6 +289,7 @@ impl<'a> Walk<'a> {
     pub fn again(self) -> Walk<'a> {
         let mut w = Walk::with(self.store, self.staging, self.profile, &self.root, None);
         w.through = true;
+        w.individual = self.individual;
         w.report = self.report;
         w
     }
@@ -496,7 +507,7 @@ impl<'a> Walk<'a> {
         let children = children(self.profile, &id, kind, bytes)?;
         if let Kind::Node { data, .. } = kind {
             let n = Node::decode(bytes)?;
-            if self.is_whole(&n)? {
+            if !self.individual && self.is_whole(&n)? {
                 self.claimed.extend(n.children.iter().map(|c| c.id));
                 self.whole.push((id, n, data));
             }

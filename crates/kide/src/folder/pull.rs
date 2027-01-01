@@ -14,7 +14,10 @@ use super::repair::repair;
 use super::scan::{ScanReport, scan};
 use super::snapshots::Whole;
 use crate::error::{Error, Result, invalid};
-use crate::fetch::{FetchReport, fetch};
+use crate::fetch::{
+    FetchReport, Walk,
+    sources::{self, Quality, Source},
+};
 use crate::format::path::snapshot_id;
 use crate::hash::Hash;
 use crate::iface::{ChangeSource, Resolver, Session, Transport, Workspace};
@@ -78,31 +81,38 @@ fn haves(folder: &Folder) -> Result<Vec<Hash>> {
 /// (§4.1) is repaired over the same session first; a scan, plan or apply
 /// that meets such an object repairs and runs again, once.
 pub fn pull(folder: &mut Folder, with: Pulling, peer: &str) -> Result<PullReport> {
+    pull_from(folder, with, peer, &Quality::default(), &[])
+}
+
+/// Pull the root from `peer`, optionally sharing its missing objects with
+/// authorized mirrors. The caller must grant all sources the same scope.
+/// Each mirror proves its own identity using its supplied transport.
+pub fn pull_from(
+    folder: &mut Folder,
+    mut with: Pulling,
+    peer: &str,
+    quality: &Quality,
+    mirrors: &[Source],
+) -> Result<PullReport> {
     if folder.config.mode == Mode::Send {
         return invalid("a send folder never pulls (mode = send)");
     }
-    let Pulling {
-        ws,
-        source,
-        resolver,
-        transport,
-        platform,
-        mut review,
-    } = with;
-    let scanned = scan(folder, ws, source, platform);
+    let scanned = scan(folder, with.ws, with.source, with.platform);
     if let Err(e) = &scanned
         && !damage(folder, e)
     {
         return Err(e.clone());
     }
-    let mut session = transport.connect(peer)?;
+    let begin = std::time::Instant::now();
+    let mut session = with.transport.connect(peer)?;
     let remote = session.hello(&folder.head)?;
+    quality.hello(begin.elapsed());
     let mut r = PullReport {
         scan: match scanned {
             Ok(s) => s,
             Err(_) => {
                 repair(folder, &mut *session, &[folder.head])?;
-                scan(folder, ws, source, platform)?
+                scan(folder, with.ws, with.source, with.platform)?
             }
         },
         remote,
@@ -117,15 +127,7 @@ pub fn pull(folder: &mut Folder, with: Pulling, peer: &str) -> Result<PullReport
         return Ok(r);
     }
     let mut run = |folder: &mut Folder, session: &mut dyn Session, r: &mut PullReport| {
-        merge(
-            folder,
-            session,
-            ws,
-            resolver,
-            platform,
-            review.as_deref_mut(),
-            r,
-        )
+        merge(folder, session, &mut with, r, quality, mirrors)
     };
     match run(folder, &mut *session, &mut r) {
         // Once the fetch is done, what is missing was taken for stored (§4.1).
@@ -156,28 +158,25 @@ fn damage(folder: &Folder, e: &Error) -> bool {
 fn merge(
     folder: &mut Folder,
     session: &mut dyn Session,
-    ws: &dyn Workspace,
-    resolver: &dyn Resolver,
-    platform: &Platform,
-    review: Option<&mut Review>,
+    with: &mut Pulling,
     r: &mut PullReport,
+    quality: &Quality,
+    mirrors: &[Source],
 ) -> Result<()> {
     let store = folder.store.clone();
     let staging = folder.staging()?;
     let have = haves(folder)?;
-    // Fetching syncs the store and clears staging.
-    r.fetch = Some(fetch(
-        session, &*store, &staging, &Manifests, &r.remote, &have,
-    )?);
+    let walk = Walk::new(&*store, &staging, &Manifests, &r.remote);
+    r.fetch = Some(sources::fetch(session, quality, mirrors, walk, &have)?);
     validate_manifest(&*store, &r.remote)?;
     let local = folder.head;
     let mut p = plan(
         &*store,
-        resolver,
+        with.resolver,
         &folder.index,
         &local,
         &r.remote,
-        platform,
+        with.platform,
     )?;
     // Ignored paths (§5.8) are held: recorded, never written.
     let live = p.target.iter().filter(|(_, t)| t.kind.is_some());
@@ -186,14 +185,14 @@ fn merge(
         .map(|(path, _)| path.clone())
         .collect();
     p.held.extend(ignored);
-    if let Some(review) = review {
+    if let Some(review) = with.review.as_deref_mut() {
         review(&mut p, &folder.index)?;
     }
     closed(folder, &p)?;
     whole_snapshots(folder, &p)?;
     r.decided = p.decided;
     r.merged = p.merged.clone();
-    r.apply = apply(folder, ws, &p)?;
+    r.apply = apply(folder, with.ws, &p)?;
     Ok(())
 }
 

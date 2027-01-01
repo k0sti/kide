@@ -174,7 +174,20 @@ fn pull_with(a: &Args, resolver: &dyn Resolver, deletions: Deletions, one: bool)
     let choice = folder.config.transport;
     let ws = folder.workspace();
     let mut failures = 0;
-    for (key, addr) in peers {
+    let routes: Vec<_> = peers
+        .iter()
+        .map(|(_, addr)| kide::fetch::sources::Source {
+            transport: transport.clone(),
+            peer: quic::address(choice, *addr),
+            quality: Default::default(),
+        })
+        .collect();
+    for (i, (key, _)) in peers.into_iter().enumerate() {
+        let mirrors: Vec<_> = routes
+            .iter()
+            .filter(|r| r.peer != routes[i].peer)
+            .cloned()
+            .collect();
         let with = Pulling {
             ws: &ws,
             source: &mut Rescan,
@@ -183,7 +196,13 @@ fn pull_with(a: &Args, resolver: &dyn Resolver, deletions: Deletions, one: bool)
             platform: &Platform::current(),
             review: None,
         };
-        match kide::folder::pull::pull(&mut folder, with, &quic::address(choice, addr)) {
+        match kide::folder::pull::pull_from(
+            &mut folder,
+            with,
+            &routes[i].peer,
+            &routes[i].quality,
+            &mirrors,
+        ) {
             Ok(r) => {
                 let x = &r.apply;
                 println!(
@@ -425,7 +444,7 @@ pub fn run(a: &Args) -> Out<()> {
         ws: &ws,
         source: &mut Rescan,
         resolver: &DecisionTable,
-        transport: &*transport,
+        transport,
         platform: &Platform::current(),
         peers: peers.collect(),
         timers: Timers::of(&folder.config),

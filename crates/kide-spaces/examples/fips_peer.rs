@@ -245,6 +245,7 @@ fn serve(dir: &str, device: &str, addr: &str) -> Out<()> {
 fn pull_from(dir: &str, device: &str, server: &str, addr: &str) -> Out<()> {
     let mut p = Peer::open(dir)?;
     let transport = Mutual {
+        scope: None,
         tcp: Tcp::default(),
         key: Arc::new(Secret::from_bytes(&key(device)?.to_bytes())?),
         server: public(server)?,

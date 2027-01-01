@@ -105,6 +105,7 @@ pub fn client(folder: &Folder) -> Result<Arc<dyn Transport>> {
             let key = secret(folder)?;
             for (peer, addr) in Network::of(&folder.config)?.peers {
                 let client = Mutual {
+                    scope: None,
                     tcp: Tcp::default(),
                     key: key.clone(),
                     server: peer.0,

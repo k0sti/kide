@@ -2236,6 +2236,7 @@ fn devices_of_members_connect_over_fips() {
     let addr = server.addr().to_string();
     let on = |node: &KeySigner| *from.lock().unwrap() = fips::address(&node.public_key()).into();
     let client = |k: &KeySigner| Mutual {
+        scope: None,
         tcp: Tcp::default(),
         key: Arc::new(kide_secret(k)),
         server: laptop.public_key(),
